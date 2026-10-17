@@ -49,8 +49,11 @@ async function setup(specs: HookSpec[]) {
   );
   const { default: hooksAndRulesExtension } = await import("../../packages/pi-hooks-rules/index.ts");
   const handlers = new Map<string, Handler>();
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
   hooksAndRulesExtension({
-    registerCommand() {},
+    registerCommand(name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      commands.set(name, command);
+    },
     on(name: string, handler: Handler) {
       handlers.set(name, handler);
     },
@@ -77,7 +80,8 @@ async function setup(specs: HookSpec[]) {
           .map((line) => JSON.parse(line))
       : [];
   await emit("session_start", { reason: "startup" });
-  return { emit, notices, payloads };
+  const command = (args: string) => commands.get("hooks")!.handler(args, ctx);
+  return { emit, command, notices, payloads };
 }
 
 const settleEvent = (entries: unknown[] = [], outcome = "completed") => ({
@@ -195,28 +199,67 @@ test("agent_before_settle does not continue when the hook fails", async () => {
   assert.match(notices.at(-1)?.message ?? "", /hook-0 failed with exit 2/);
 });
 
-test("session_start context is injected once and before_agent_start context on every run", async () => {
-  const { emit, payloads } = await setup([
-    { event: "session_start", mode: "context", value: "repo is on branch main" },
-    { event: "before_agent_start", mode: "context", value: "today is Monday" },
+const customStartMessage = {
+  role: "custom",
+  customType: "task-complete",
+  content: [{ type: "text", text: "Background task finished" }],
+  display: false,
+  details: { taskId: "task-1" },
+  timestamp: 123,
+};
+const startCases: Array<{
+  name: string;
+  trigger: Record<string, unknown>;
+  fields: Record<string, unknown>;
+}> = [
+  {
+    name: "user",
+    trigger: { messageType: "user", prompt: "hi" },
+    fields: { message_type: "user", prompt: "hi" },
+  },
+  {
+    name: "custom",
+    trigger: { messageType: "custom", message: customStartMessage },
+    fields: { message_type: "custom", message: customStartMessage },
+  },
+  { name: "legacy user", trigger: { prompt: "hi" }, fields: { message_type: "user", prompt: "hi" } },
+];
+
+for (const { name, trigger, fields } of startCases) {
+  test(`before_agent_start forwards the ${name} trigger and injects context once per session`, async () => {
+    const { emit, payloads } = await setup([
+      { event: "session_start", mode: "context", value: "repo is on branch main" },
+      { event: "before_agent_start", mode: "context", value: "today is Monday" },
+    ]);
+    const start = (nextTrigger: Record<string, unknown>) =>
+      emit("before_agent_start", { ...nextTrigger, systemPrompt: "BASE", systemPromptOptions: { sections: {} } });
+    assert.deepEqual(await start(trigger), {
+      message: {
+        customType: "hooks-rules-context",
+        content: "repo is on branch main\n\ntoday is Monday",
+        display: false,
+      },
+    });
+    const [sessionStart, agentStart] = payloads();
+    assert.equal(sessionStart.hook_event_name, "session_start");
+    assert.equal(sessionStart.reason, "startup");
+    assert.deepEqual(agentStart, { hook_event_name: "before_agent_start", cwd, ...fields });
+
+    // The next run may be started by the other trigger type; session context stays consumed.
+    for (const next of startCases) {
+      assert.deepEqual(await start(next.trigger), {
+        message: { customType: "hooks-rules-context", content: "today is Monday", display: false },
+      });
+    }
+  });
+}
+
+test("/hooks test uses a user-triggered before_agent_start sample", async () => {
+  const { command, payloads } = await setup([{ event: "before_agent_start", mode: "allow" }]);
+  await command("test hook-0");
+  assert.deepEqual(payloads(), [
+    { hook_event_name: "before_agent_start", cwd, message_type: "user", prompt: "pi hook test" },
   ]);
-  const start = () =>
-    emit("before_agent_start", { prompt: "hi", systemPrompt: "BASE", systemPromptOptions: { sections: {} } });
-  assert.deepEqual(await start(), {
-    message: {
-      customType: "hooks-rules-context",
-      content: "repo is on branch main\n\ntoday is Monday",
-      display: false,
-    },
-  });
-  assert.deepEqual(await start(), {
-    message: { customType: "hooks-rules-context", content: "today is Monday", display: false },
-  });
-  const [sessionStart, agentStart] = payloads();
-  assert.equal(sessionStart.hook_event_name, "session_start");
-  assert.equal(sessionStart.reason, "startup");
-  assert.equal(agentStart.hook_event_name, "before_agent_start");
-  assert.equal(agentStart.prompt, "hi");
 });
 
 test("session_shutdown hooks receive the reason and report failures", async () => {

@@ -1,6 +1,6 @@
 # pi-hooks-rules
 
-A Pi 0.84.3+ package (compatible with Pi 1.0) for Node.js 22.19+ that provides:
+A Pi 0.84.3+ package (compatible with Pi 1.0 and 1.3) for Node.js 22.19+ that provides:
 
 - `/hooks` interactive management and command-line actions.
 - Global and trusted-project hook configuration.
@@ -104,12 +104,24 @@ Lifecycle hooks run for every occurrence of their event; they have no `tools` se
 | `session_start` | `reason` (`startup`, `reload`, `new`, `resume`, `fork`), `previous_session_file` | Ignored | Warning | Environment checks, session context |
 | `input` | `prompt`, `source`, `streaming_behavior`, `image_count` | Drops the prompt and shows the reason | Drops the prompt | Prompt policy |
 | `user_bash` | `tool_name: "Bash"`, `tool_input.command`, `exclude_from_context` | Blocks the `!`/`!!` command and records the reason as its output | Blocks the command | Reusing command guards for user shell commands |
-| `before_agent_start` | `prompt` | Ignored | Warning | Per-run context |
+| `before_agent_start` | `message_type` (`user` or `custom`); `prompt` for user runs, `message` for custom runs | Ignored | Warning | Per-run context |
 | `agent_before_settle` | `outcome`, `stop_hook_active` | Continues the run with the reason as the next instruction | Warning; the run finishes | Stop checks such as "tests still fail" |
 | `session_before_compact` | `reason` (`manual`, `threshold`, `overflow`), `will_retry`, `custom_instructions` | Cancels compaction | Warning; compaction continues | Preserving full history |
 | `session_shutdown` | `reason` (`quit`, `reload`, `new`, `resume`, `fork`), `target_session_file` | Ignored | Warning | Cleanup, notifications |
 
-- **Context injection.** A successful `session_start` or `before_agent_start` hook can print `{ "hookSpecificOutput": { "additionalContext": "..." } }`. The text is added to the next run as a hidden context message: `session_start` context once, `before_agent_start` context on every run.
+On Pi 1.2+, `before_agent_start` also fires when `pi.sendMessage(..., { triggerTurn: true })` starts a run while idle. These hooks and rules run for both trigger types. User runs receive `message_type: "user"` and the original `prompt`; custom runs receive `message_type: "custom"` and the starting `message`, with no `prompt`. `message` is the JSON-serialized Pi custom message, including `customType`, `content`, `display`, and any `details`; its content can be a string or an array of text/image parts. Older Pi user events are reported as `message_type: "user"` too. `/hooks test` uses a user-triggered sample.
+
+Prompt-only `before_agent_start` scripts should check the type before using `prompt`:
+
+```js
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk;
+const { message_type, prompt } = JSON.parse(raw);
+if (message_type !== "user") process.exit(0);
+// Apply prompt-specific logic here.
+```
+
+- **Context injection.** A successful `session_start` or `before_agent_start` hook can print `{ "hookSpecificOutput": { "additionalContext": "..." } }`. The text is added as a hidden context message: `session_start` context once on the next run (user or custom), `before_agent_start` context on every run.
 - **Settle continuations.** `agent_before_settle` hooks run only for runs that completed normally, never for aborted or failed ones. A denial must include a non-empty reason; it is shown in the transcript and sent to the model. One run can be continued at most 3 times; `stop_hook_active` is `true` after the first continuation so a hook can avoid repeating itself.
 - **Compaction.** Cancelling an `overflow` compaction also stops the overflow retry. A failing compaction hook never cancels compaction.
 - **Shutdown.** `session_shutdown` hooks run while Pi is exiting or replacing the session; keep them short.

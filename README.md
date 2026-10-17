@@ -19,4 +19,6 @@ npm install
 npm run check
 ```
 
+The Pi SDK is pinned to `1.0.1` for its `brace-expansion` security fix. A scoped override keeps `pi-codemode` at `1.0.1`, since newer declarations removed `MCP_TYPESCRIPT_PREAMBLE`, which this SDK requires. Revisit the override when upgrading the SDK and rerun `npm run check`.
+
 Each plugin belongs in `packages/<package-name>/`; cross-package tests belong in `test/`.

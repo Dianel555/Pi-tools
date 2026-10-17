@@ -56,33 +56,39 @@ async function loadExtension() {
   return { handlers, ctx };
 }
 
-test("unscoped rules are added as a prompt section instead of forcing the whole system prompt", async () => {
-  const { handlers, ctx } = await loadExtension();
-  const sections: Record<string, string> = {};
-  const result = await handlers.get("before_agent_start")!(
-    { type: "before_agent_start", prompt: "hi", systemPrompt: "BASE", systemPromptOptions: { sections } },
-    ctx,
-  );
-  assert.equal(result, undefined);
-  assert.match(sections.auto_loaded_rules ?? "", /Always cite sources\./);
-});
+for (const [name, trigger] of [
+  ["user", { messageType: "user", prompt: "hi" }],
+  ["custom", { messageType: "custom", message: { role: "custom", customType: "test", content: "done", display: false } }],
+  ["legacy user", { prompt: "hi" }],
+] as const) {
+  test(`unscoped rules use a prompt section for a ${name} run`, async () => {
+    const { handlers, ctx } = await loadExtension();
+    const sections: Record<string, string> = {};
+    const result = await handlers.get("before_agent_start")!(
+      { type: "before_agent_start", ...trigger, systemPrompt: "BASE", systemPromptOptions: { sections } },
+      ctx,
+    );
+    assert.equal(result, undefined);
+    assert.match(sections.auto_loaded_rules ?? "", /Always cite sources\./);
+  });
 
-test("rules are appended when an earlier handler already forced the system prompt", async () => {
-  const { handlers, ctx } = await loadExtension();
-  const sections: Record<string, string> = {};
-  // An earlier extension returned systemPrompt, so Pi set forceSystemPrompt and ignores sections.
-  const result = (await handlers.get("before_agent_start")!(
-    {
-      type: "before_agent_start",
-      prompt: "hi",
-      systemPrompt: "FORCED",
-      systemPromptOptions: { sections, forceSystemPrompt: "FORCED" },
-    },
-    ctx,
-  )) as { systemPrompt?: string } | undefined;
-  assert.match(result?.systemPrompt ?? "", /^FORCED\n\n## Auto-loaded Rules\n\n[\s\S]*Always cite sources\./);
-  assert.equal(sections.auto_loaded_rules, undefined);
-});
+  test(`rules append to an earlier forced system prompt for a ${name} run`, async () => {
+    const { handlers, ctx } = await loadExtension();
+    const sections: Record<string, string> = {};
+    // An earlier extension returned systemPrompt, so Pi set forceSystemPrompt and ignores sections.
+    const result = (await handlers.get("before_agent_start")!(
+      {
+        type: "before_agent_start",
+        ...trigger,
+        systemPrompt: "FORCED",
+        systemPromptOptions: { sections, forceSystemPrompt: "FORCED" },
+      },
+      ctx,
+    )) as { systemPrompt?: string } | undefined;
+    assert.match(result?.systemPrompt ?? "", /^FORCED\n\n## Auto-loaded Rules\n\n[\s\S]*Always cite sources\./);
+    assert.equal(sections.auto_loaded_rules, undefined);
+  });
+}
 
 test("tool_result keeps structuredContent when rules or hook failures are appended", async () => {
   const { handlers, ctx } = await loadExtension();

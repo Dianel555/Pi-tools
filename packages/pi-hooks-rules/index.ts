@@ -116,7 +116,7 @@ const SAMPLE_LIFECYCLE_FIELDS: Record<LifecycleHookEvent, Record<string, unknown
   session_start: { reason: "startup" },
   input: { prompt: "pi hook test", source: "interactive" },
   user_bash: { tool_name: "Bash", tool_input: { command: "printf pi-hook-test" }, exclude_from_context: false },
-  before_agent_start: { prompt: "pi hook test" },
+  before_agent_start: { message_type: "user", prompt: "pi hook test" },
   agent_before_settle: { outcome: "completed", stop_hook_active: false },
   session_before_compact: { reason: "manual", will_retry: false },
   session_shutdown: { reason: "quit" },
@@ -974,7 +974,11 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    const outcome = await runLifecycleHooks("before_agent_start", ctx, { prompt: event.prompt }, ctx.signal);
+    // Pi >= 1.2 also starts runs from custom messages; older user events have no messageType.
+    const triggerFields = "message" in event
+      ? { message_type: "custom", message: event.message }
+      : { message_type: "user", prompt: event.prompt };
+    const outcome = await runLifecycleHooks("before_agent_start", ctx, triggerFields, ctx.signal);
     reportFailures(ctx, outcome.failures);
     const contexts = [...pendingSessionContext, ...outcome.contexts];
     pendingSessionContext = [];
