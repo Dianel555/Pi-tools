@@ -21,7 +21,7 @@ Always-on-top real-time task monitor for [Pi](https://github.com/earendil-works/
 pi install npm:@dianel/pi-hud
 ```
 
-After installation, restart Pi. The monitor window appears in the top-left corner when a Pi session starts. Compatible with Pi 1.0 and its default fullscreen TUI.
+After installation, restart Pi. The monitor window appears in the top-left corner when a Pi session starts. Checked with Pi 1.3.0 and its default fullscreen TUI.
 
 ## Features
 
@@ -124,16 +124,16 @@ Automatic mapping is provider-scoped and uses the actual provider/model from the
 
 Right-click the monitor and open **Theme** to choose **Dark**, **White**, or **Paper Beige**. Open **Language / 语言** to switch between English and Chinese. The same menu switches between the rectangular monitor and the circular dock. Theme, language, shape and geometry preferences are saved and restored on the next launch.
 
-The compact 50-point circle is divided into three visual layers: enlarged Pi logo, inner cache ring, and outer context ring. The context ring is the outermost layer. The rings are intentionally bold and close to the center, while the outer silhouette remains a clean circle. Window, image and docking geometry share the same DPI-scaled pixel size, so the circle is never cropped. Interior artwork is rendered at 6× resolution with native per-pixel alpha on Windows.
+The compact 50-point circle has an enlarged official Pi logo, an inner cache ring, and an outer context ring. The two bands touch without a decorative gap; the window, image and docking geometry keep the same DPI-scaled size. Static artwork is supersampled at 6× resolution with native per-pixel alpha on Windows.
 
-Two bold, closely spaced rings with rounded ends show progress against fixed thirds of capacity:
+Rounded progress bands use continuous gradients fixed to capacity, not stretched to the current percentage:
 
-- **Outer — context**, a cool ramp of cyan → blue → purple
-- **Inner — cache hit**, a warm ramp of green → amber → red
+- **Outer — context**, cyan → lavender → soft pink → lavender → cyan
+- **Inner — cache hit**, green → yellow → red
 
-Each stage is mostly solid, with a short continuous gradient at its boundary. The rings and outer shell never breathe, rotate or change color with agent state.
+During **THINKING** and **RUNNING**, a narrow luminous front travels clockwise along the context band and counterclockwise along the cache band. Their angular speeds stay close (81.6°/s and 78.72°/s) even when the percentages differ. The short textured afterglow starts at the front's brightness, then smoothly fades without an independent flickering layer. The light only brightens the filled bands: the true percentages, empty tracks, logo and outline do not animate. The center no longer breathes.
 
-Only the center light breathes brighter: purple for **THINKING**, cyan for **RUNNING**, and still for **IDLE**. The logo area has no extra status label. Hover adds an eased highlight; pressing gently dims the inset material. Static layers are cached independently of animation, with a 33ms frame timer only while active or settling. Right-click **motion_off** to disable breathing and transitions; this preference is saved.
+**IDLE**, unknown/zero progress, and disabled motion have no runner. Hover adds an eased highlight; pressing gently dims the inset material. Static geometry and masks have bounded caches; each frame evaluates only the lit arc at 3× resolution, without additional runtime dependencies. The existing 33ms frame timer runs only while there is visible activity or an interaction is settling. Right-click **Disable orb motion** to stop the runner and transitions; this preference is saved.
 
 It remains free-floating until its edge meets a screen edge, where it parks halfway off-screen; clicking the parked circle reveals or hides its full face. Hovering fades in a smaller, translucent rounded frosted summary with bold dark text beside the circle, without the current command. Both the orb and summary use antialiased per-pixel alpha on Windows to avoid jagged color-key edges. Minimizing or returning to the rectangle cancels orb animation and popup timers.
 

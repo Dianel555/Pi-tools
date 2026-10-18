@@ -1233,17 +1233,18 @@ class HUD(tk.Tk):
         tokens = self._latest.get("tokens")
         tokens = tokens if isinstance(tokens, dict) else {}
         state = orb_state(self._latest)
-        color = {"running": "#22d6ff", "thinking": "#ad6bff"}.get(state, C["dim"])
-        frame = self._orb_motion.sample(
-            time.monotonic(), state, color, self._orb_hovered,
-            self._drag is not None, reduced=not self._orb_motion_enabled,
-        )
         values = (clamp_percent(tokens.get("ctx_pct")), clamp_percent(tokens.get("hit_rate")))
-        motion = (round(frame.pulse, 3), round(frame.hover, 3), round(frame.press, 3))
-        key = (C["bg"], frame.color, state, values, self._orb_size, motion, self._alpha)
+        frame = self._orb_motion.sample(
+            time.monotonic(), state, self._orb_hovered,
+            self._drag is not None, reduced=not self._orb_motion_enabled,
+            has_progress=any(value is not None and value > 0 for value in values),
+        )
+        motion = (None if frame.elapsed is None else round(frame.elapsed, 3),
+                  round(frame.hover, 3), round(frame.press, 3))
+        key = (C["bg"], state, values, self._orb_size, motion, self._alpha)
         if self._orb_cache != key:
-            self._orb_rendered = render_orb(C["bg"], frame.color, *values, C, self._orb_size,
-                                           tint=motion[0], hover=motion[1], pressed=motion[2], state=state)
+            self._orb_rendered = render_orb(C["bg"], *values, C, self._orb_size,
+                                           elapsed=motion[0], hover=motion[1], pressed=motion[2], state=state)
             if _user32 is not None:
                 from layered import LayeredWindow
                 if self._orb_layer is None:

@@ -17,7 +17,7 @@ from theme import THEMES
 
 class OrbMaterialTests(unittest.TestCase):
     def render(self, size=133, **kwargs):
-        return orb.render_orb("#1a1b26", "#7dcfff", 48, 76, THEMES["dark"], size, **kwargs)
+        return orb.render_orb("#1a1b26", 48, 76, THEMES["dark"], size, **kwargs)
 
     def test_complete_circular_silhouette_at_different_scales(self):
         self.assertEqual(orb.ORB_SIZE, 50)
@@ -38,79 +38,47 @@ class OrbMaterialTests(unittest.TestCase):
             self.assertLess(max(radii) - min(radii), 1.6)
             self.assertGreater(min(radii), size * .46)
             self.assertEqual(image.getpixel((0, 0))[3], 0)
-            self.assertLess(image.getpixel((size // 2, 0))[3], 32)
+            self.assertLess(image.getpixel((size // 2, 0))[3], 255)
             self.assertGreater(image.getpixel((size // 2, round(size * .04)))[3], 0)
             # Alpha coverage must not darken RGB into a matte at the rim.
             self.assertTrue(all(min(image.getpixel((x, y))[:3]) > 12
                                 for y in range(size) for x in range(size)
                                 if image.getpixel((x, y))[3] > 128))
 
-    def test_animation_never_recolors_rings_or_changes_outline(self):
-        quiet = self.render(tint=0, hover=0, pressed=0, state="running")
-        active = self.render(tint=1, hover=1, pressed=1, state="running")
-        box = ImageChops.difference(quiet.convert("RGB"), active.convert("RGB")).getbbox()
-        self.assertIsNotNone(box)
-        self.assertGreater(box[0], 133 * .15)
-        self.assertGreater(box[1], 133 * .15)
-        self.assertLess(box[2], 133 * .85)
-        self.assertLess(box[3], 133 * .85)
-        for y in range(133):
-            for x in range(133):
-                if math.hypot(x - 66, y - 66) > 133 * .285:
-                    self.assertEqual(quiet.getpixel((x, y)), active.getpixel((x, y)))
-
-    def test_idle_has_no_colored_light_and_active_glow_is_smooth(self):
-        for palette in THEMES.values():
-            args = (palette["bg"],)
-            idle = orb.render_orb(*args, "#22d6ff", 48, 76, palette, 67, 0, state="idle")
-            other = orb.render_orb(*args, "#ad6bff", 48, 76, palette, 67, 1, state="idle")
-            self.assertEqual(idle.tobytes(), other.tobytes())
-            active = orb.render_orb(*args, "#22d6ff", 48, 76, palette, 67, 1, state="running")
-            self.assertNotEqual(idle.tobytes(), active.tobytes())
-        glow = orb._masks(133)[0]
-        samples = [glow.getpixel((x, 66)) for x in range(66, 97)]
-        self.assertEqual(samples, sorted(samples, reverse=True))
-        self.assertLessEqual(max(a - b for a, b in zip(samples, samples[1:])), 12)
-        self.assertGreater(samples[-1], 0)
-
-    def test_stages_have_long_smooth_handoffs_and_absolute_thresholds(self):
-        colors = orb.RING_LAYOUT[0][3]
-        self.assertEqual(orb._stage_color(colors, 60), colors[0])
-        self.assertEqual(orb._stage_color(colors, 180), colors[1])
-        self.assertEqual(orb._stage_color(colors, 300), colors[2])
-        for boundary in (120, 240):
-            a = orb._rgba(orb._stage_color(colors, boundary - .001))
-            b = orb._rgba(orb._stage_color(colors, boundary + .001))
-            self.assertLessEqual(max(abs(x-y) for x, y in zip(a, b)), 1)
-        self.assertEqual(orb._stage_color(colors, 360), colors[-1])
-        for boundary in (120, 240):
-            index = int(boundary / 120)
-            self.assertNotEqual(orb._stage_color(colors, boundary - 10), colors[index - 1])
-            self.assertNotEqual(orb._stage_color(colors, boundary + 10), colors[index])
-            self.assertEqual(orb._stage_color(colors, boundary - 14), colors[index - 1])
-            self.assertEqual(orb._stage_color(colors, boundary + 14), colors[index])
-            left = orb._rgba(orb._stage_color(colors, boundary - 14))
-            next_color = orb._rgba(orb._stage_color(colors, boundary - 13.5))
-            self.assertLessEqual(max(abs(a - b) for a, b in zip(left, next_color)), 1)
+    def test_energy_only_adds_light_inside_filled_bands_and_keeps_center_quiet(self):
+        for size in (50, 67, 133):
+            for palette in THEMES.values():
+                args = (palette['bg'], 68, 82, palette, size)
+                quiet = orb.render_orb(*args, state='running')
+                allowed = ImageChops.lighter(orb._progress_mask(size, 0, 68),
+                                             orb._progress_mask(size, 1, 82))
+                outside = ImageChops.invert(allowed.point(lambda a: 255 if a else 0))
+                for elapsed in (.8, 1.3):
+                    active = orb.render_orb(*args, elapsed=elapsed, state='running')
+                    self.assertNotEqual(quiet.tobytes(), active.tobytes())
+                    self.assertEqual(quiet.getchannel('A').tobytes(), active.getchannel('A').tobytes())
+                    self.assertIsNone(ImageChops.subtract(quiet.convert('RGB'), active.convert('RGB')).getbbox())
+                    for channel in ImageChops.difference(quiet.convert('RGB'), active.convert('RGB')).split():
+                        self.assertIsNone(ImageChops.multiply(channel, outside).getbbox())
 
     def test_missing_and_nonfinite_metrics_are_safe(self):
         for value in (None, "bad", float("nan"), float("inf"), -float("inf")):
             self.assertIsNone(orb.clamp_percent(value))
-            image = orb.render_orb("#1a1b26", "#7dcfff", value, value, {}, 100)
+            image = orb.render_orb("#1a1b26", value, value, {}, 100)
             self.assertEqual(image.size, (100, 100))
         self.assertEqual(orb.clamp_percent(-3), 0)
         self.assertEqual(orb.clamp_percent(101), 100)
 
     def test_theme_and_metric_changes_invalidate_only_bounded_static_layers(self):
         dark = self.render()
-        light = orb.render_orb("#f5f7fb", "#7dcfff", 48, 76, THEMES["white"], 133)
+        light = orb.render_orb("#f5f7fb", 48, 76, THEMES["white"], 133)
         self.assertIsNotNone(ImageChops.difference(dark.convert("RGB"), light.convert("RGB")).getbbox())
         for value in range(24):
-            orb.render_orb("#1a1b26", "#7dcfff", value, value, THEMES["dark"], 100)
+            orb.render_orb("#1a1b26", value, value, THEMES["dark"], 100)
         self.assertLessEqual(orb._ring_layer.cache_info().currsize, 16)
         before = orb._ring_layer.cache_info().misses
-        for tint in (0, .2, .4, .7, 1):
-            orb.render_orb("#1a1b26", "#7dcfff", 23, 23, THEMES["dark"], 100, tint)
+        for elapsed in (0, .2, .4, .7, 1):
+            orb.render_orb("#1a1b26", 23, 23, THEMES["dark"], 100, elapsed, state='running')
         self.assertEqual(orb._ring_layer.cache_info().misses, before)
 
 
@@ -139,35 +107,154 @@ class OrbMaterialTests(unittest.TestCase):
         self.assertLess(smaller.height, image.height)
 
 
+class OrbPreviewTests(unittest.TestCase):
+    def test_shipped_gif_uses_one_alpha_composite_and_keeps_logo_static(self):
+        path = Path(__file__).resolve().parents[2] / 'packages' / 'pi-hud' / 'assets' / 'orb-motion.gif'
+        with Image.open(path) as gif:
+            self.assertEqual(gif.n_frames, 375)
+            initial = gif.convert('RGB')
+            palette = THEMES['dark']
+            for col, state in enumerate(('idle', 'thinking', 'running')):
+                image = orb.render_orb(palette['bg'], 68, 82, palette, 67,
+                                       elapsed=0, state=state)
+                # Match the preview card, not the HUD material; compositing on
+                # an already-drawn orb incorrectly doubles edge coverage.
+                expected = Image.new('RGB', (67, 67), '#19212e')
+                expected.paste(image, (0, 0), image)
+                expected = expected.quantize(palette=gif, dither=Image.Dither.NONE).convert('RGB')
+                x = 147 + col * 205
+                actual = initial.crop((x, 160, x+67, 227))
+                self.assertEqual(actual.tobytes(), expected.tobytes())
+            duration = 0
+            for index in range(gif.n_frames):
+                gif.seek(index)
+                duration += gif.info['duration']
+                frame = gif.convert('RGB')
+                for col in range(3):
+                    x = 147 + col * 205
+                    box = (x+20, 180, x+47, 207)
+                    self.assertEqual(frame.crop(box).tobytes(), initial.crop(box).tobytes())
+            self.assertEqual(duration, 15000)
+
+
 class OrbMotionTests(unittest.TestCase):
     def test_hover_and_press_ease_then_settle_without_overshoot(self):
         motion = orb.OrbMotion()
-        motion.sample(0, "idle", "#778899")
-        first = motion.sample(.033, "idle", "#778899", hovered=True, pressed=True)
+        motion.sample(0, "idle")
+        first = motion.sample(.033, "idle", hovered=True, pressed=True)
         self.assertTrue(0 < first.hover < 1 and 0 < first.press < 1)
-        settled = motion.sample(2, "idle", "#778899", hovered=True, pressed=True)
+        settled = motion.sample(2, "idle", hovered=True, pressed=True)
         self.assertEqual((settled.hover, settled.press, settled.animate), (1, 1, False))
-        motion.sample(2.033, "idle", "#778899")
-        settled = motion.sample(4, "idle", "#778899")
+        motion.sample(2.033, "idle")
+        settled = motion.sample(4, "idle")
         self.assertEqual((settled.hover, settled.press, settled.animate), (0, 0, False))
 
     def test_interaction_after_long_idle_still_eases(self):
         motion = orb.OrbMotion()
-        motion.sample(0, "idle", "#778899")
-        frame = motion.sample(600, "idle", "#778899", hovered=True)
+        motion.sample(0, "idle")
+        frame = motion.sample(600, "idle", hovered=True)
         self.assertTrue(0 < frame.hover < 1)
         self.assertTrue(frame.animate)
 
     def test_motion_is_time_based_and_reduced_mode_is_static(self):
         motion = orb.OrbMotion()
-        a = motion.sample(0, "thinking", "#aabbcc")
-        b = motion.sample(.9, "thinking", "#aabbcc")
-        self.assertNotEqual(a.pulse, b.pulse)
+        a = motion.sample(0, "thinking")
+        b = motion.sample(.9, "thinking")
+        self.assertNotEqual(a.elapsed, b.elapsed)
         self.assertTrue(b.animate)
+        # Transition between active states preserves the angular clock.
+        self.assertEqual(motion.sample(1, "running").elapsed, 1)
         for now in (1, 2, 10):
-            frame = motion.sample(now, "running", "#abcdef", hovered=True, reduced=True)
+            frame = motion.sample(now, "running", hovered=True, reduced=True)
             self.assertFalse(frame.animate)
-            self.assertEqual((frame.pulse, frame.hover, frame.color), (.5, 1, "#abcdef"))
+            self.assertEqual((frame.elapsed, frame.hover), (None, 1))
+        self.assertEqual(motion.sample(11, "running").elapsed, 0)
+
+
+class EnergyFlowTests(unittest.TestCase):
+    def test_gradient_is_continuous_across_whole_circle_and_not_fixed_thirds(self):
+        for index, (_inset, _width, _key, colors) in enumerate(orb.RING_LAYOUT):
+            self.assertNotEqual(orb._stage_color(colors, 35), orb._stage_color(colors, 65))
+            for boundary in range(1, 360):
+                a = orb._rgba(orb._stage_color(colors, boundary - .01))
+                b = orb._rgba(orb._stage_color(colors, boundary + .01))
+                self.assertLessEqual(max(abs(x-y) for x, y in zip(a,b)), 1)
+            self.assertEqual(orb._stage_color(colors, 0), colors[0])
+            self.assertEqual(orb._stage_color(colors, 360), colors[-1])
+        self.assertEqual(orb.RING_LAYOUT[0][3][0], orb.RING_LAYOUT[0][3][-1])
+
+    def test_geometry_matches_approved_mockup_without_enlarging_window(self):
+        self.assertEqual(orb.ORB_SIZE, 50)
+        for size in (67, 133):
+            (outer, width0), (inner, width1) = orb._ring_geometry(size*6)
+            self.assertAlmostEqual(outer-width0/2, inner+width1/2)
+            self.assertAlmostEqual(outer+width0/2, size*6*.491)
+            logo = orb._mark_layer(size).getchannel('A').point(lambda a: 255 if a>=128 else 0).getbbox()
+            self.assertAlmostEqual(logo[2]-logo[0], size*25.7/67, delta=2)
+            self.assertAlmostEqual(width0/6, size*.108, delta=.1)
+            self.assertAlmostEqual(width1/6, size*.096, delta=.1)
+
+    def test_near_equal_angular_speeds_do_not_depend_on_progress_length(self):
+        for value in (1, 8, 36, 68, 82, 100):
+            for index, speed in enumerate(orb.FLOW_SPEEDS):
+                span=value*3.6
+                a=orb._flow_head(.13,value,index)
+                b=orb._flow_head(.14,value,index)
+                delta=((b-a) if index==0 else (a-b)) % span
+                self.assertAlmostEqual(delta/.01, speed, places=7)
+        self.assertLess(abs(orb.FLOW_SPEEDS[1]/orb.FLOW_SPEEDS[0]-1), .04)
+
+    def test_same_birth_brightness_narrow_shoulder_then_monotone_decay(self):
+        values=[orb._flow_decay(i/1000) for i in range(1001)]
+        self.assertEqual(values[0],1)
+        self.assertEqual(values[-1],0)
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertLess(orb._flow_decay(.16), .85)
+        self.assertGreater(orb._flow_decay(.5),0)
+        self.assertEqual(orb._flow_decay(-1),1)
+        self.assertEqual(orb._flow_decay(2),0)
+        for direction,speed in ((1,orb.FLOW_SPEEDS[0]),(-1,orb.FLOW_SPEEDS[1])):
+            born=[]
+            for dt in (0,.05,.1):
+                distance=direction*((80+direction*8+direction*speed*dt)-80)
+                born.append(.7+dt-distance/speed)
+            textures=[orb._flow_texture(math.radians(80), .3, birth) for birth in born]
+            self.assertAlmostEqual(min(textures), max(textures), places=12)
+
+    def test_idle_reduced_zero_unknown_and_nonfinite_progress_have_no_runner(self):
+        for values in ((0,0),(None,None),('bad',float('nan'))):
+            a=orb.render_orb('#1a1b26',*values,{},67,elapsed=.4,state='running')
+            b=orb.render_orb('#1a1b26',*values,{},67,elapsed=1.3,state='running')
+            self.assertEqual(a.tobytes(),b.tobytes())
+        args=('#1a1b26',68,82,{},67)
+        self.assertEqual(orb.render_orb(*args,elapsed=.4,state='idle').tobytes(),
+                         orb.render_orb(*args,elapsed=1.3,state='idle').tobytes())
+        motion=orb.OrbMotion()
+        for now in (0,1,2):
+            frame=motion.sample(now,'running',has_progress=False)
+            self.assertIsNone(frame.elapsed)
+            self.assertFalse(frame.animate)
+
+    def test_tiny_and_full_arcs_remain_clipped_and_full_circle_wraps_smoothly(self):
+        for size in (50,67,133):
+            for value in (1,8,100):
+                for index in (0,1):
+                    allowed=orb._progress_mask(size,index,value)
+                    outside=ImageChops.invert(allowed.point(lambda a:255 if a else 0))
+                    for t in (.01,.5,1.2):
+                        mask=orb._flow_mask(size,index,value,t)
+                        self.assertIsNone(ImageChops.multiply(mask,outside).getbbox())
+            for index,speed in enumerate(orb.FLOW_SPEEDS):
+                # Neither a full-circle wrap nor its optical tail should blink.
+                offset=0 if index==0 else .37*360
+                wrap=(360-offset)/speed
+                a=orb._flow_mask(size,index,100,wrap-.001)
+                b=orb._flow_mask(size,index,100,wrap+.001)
+                self.assertIsNotNone(a.getbbox())
+                self.assertIsNotNone(b.getbbox())
+                # A 2ms step can move this deliberately narrow front by .16°;
+                # permit that continuous change, but not a wrap-time blink.
+                self.assertLess(max(ImageChops.difference(a,b).tobytes()),32)
 
 
 class NativeAlphaTests(unittest.TestCase):
@@ -188,7 +275,7 @@ class NativeAlphaTests(unittest.TestCase):
         root.geometry("67x67+100+100")
         root.update_idletasks()
         presenter = layered.LayeredWindow(root)
-        image = orb.render_orb("#1a1b26", "#22d6ff", 48, 76, THEMES["dark"], 67)
+        image = orb.render_orb("#1a1b26", 48, 76, THEMES["dark"], 67)
         try:
             presenter.present(image)
             kernel = ctypes.WinDLL("kernel32")
@@ -307,6 +394,18 @@ class OrbLifecycleTests(unittest.TestCase):
                 self.assertEqual(hud._orb_canvas.winfo_width(), hud._orb_rendered.width)
                 self.assertIsNotNone(hud._orb_layer.hwnd)
                 self.assertIsNotNone(hud._orb_after)
+                # Empty telemetry stops the loop; new progress restarts it and
+                # invalidates the static ring cache without resizing the orb.
+                size = hud.winfo_width()
+                hud._render({'agent_active': True, 'tokens': {'ctx_pct': None, 'hit_rate': 0}})
+                pump()
+                self.assertIsNone(hud._orb_after)
+                unknown = hud._orb_rendered.tobytes()
+                hud._render({'agent_active': True, 'tokens': {'ctx_pct': 68, 'hit_rate': 82}})
+                pump()
+                self.assertIsNotNone(hud._orb_after)
+                self.assertNotEqual(unknown, hud._orb_rendered.tobytes())
+                self.assertEqual(hud.winfo_width(), size)
                 hud._toggle_alpha()
                 pump()
                 self.assertEqual(float(hud.attributes("-alpha")), 1.0)

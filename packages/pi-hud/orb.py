@@ -1,9 +1,11 @@
 """Circular HUD geometry, docking, and summary presentation."""
 
+import colorsys
 import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Optional
 
 from i18n import translate
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -15,9 +17,10 @@ DOCK_THRESHOLD = 8
 POPUP_GAP = 8
 CHROME = "#010203"
 RING_LAYOUT = (
-    (0.020, 0.096, "ctx", ("#44bdda", "#668cf4", "#a58bed")),
-    (0.130, 0.084, "cache", ("#82b895", "#ddba75", "#d18a86")),
+    (0.009, 0.108, "ctx", ("#7ccbd9", "#b7afe7", "#eaa5ce", "#b9aae5", "#7ccbd9")),
+    (0.117, 0.096, "cache", ("#56b977", "#e5bf42", "#de6664")),
 )
+FLOW_SPEEDS = (81.6, 78.72)  # Degrees/second, not laps/second of a varying arc.
 
 
 def mix_color(start, end, amount):
@@ -157,10 +160,9 @@ def summary_segments(data, language="en"):
 
 @dataclass(frozen=True)
 class MotionFrame:
-    pulse: float
+    elapsed: Optional[float]
     hover: float
     press: float
-    color: str
     animate: bool
 
 
@@ -169,13 +171,14 @@ class OrbMotion:
 
     def __init__(self):
         self.last = None
+        self.started = None
         self.hover = self.press = 0.0
-        self.color = None
-        self.targets = (False, False, None)
+        self.targets = (False, False)
 
-    def sample(self, now, state, color, hovered=False, pressed=False, reduced=False):
+    def sample(self, now, state, hovered=False, pressed=False, reduced=False,
+               has_progress=True):
         dt = max(0.0, now - self.last) if self.last is not None else 0.0
-        targets = (hovered, pressed, color)
+        targets = (hovered, pressed)
         if targets != self.targets:
             # Idle has no frame loop; its elapsed time is not interaction time.
             dt = min(dt, 1 / 30)
@@ -189,49 +192,40 @@ class OrbMotion:
 
         self.hover = approach(self.hover, int(hovered))
         self.press = approach(self.press, int(pressed))
-        self.color = color if reduced or self.color is None else mix_color(self.color, color, amount)
-        # Integer colors need a final snap to avoid an endless one-channel timer.
-        if max(abs(a - b) for a, b in zip(_rgba(self.color), _rgba(color))) <= 2:
-            self.color = color
-        active = state != "idle"
-        period = 2.8 if state == "running" else 3.6
-        pulse = .5 if reduced or not active else .5 - .5 * math.cos(now * math.tau / period)
-        settling = self.hover != int(hovered) or self.press != int(pressed) or self.color != color
-        return MotionFrame(pulse, self.hover, self.press, self.color, not reduced and (active or settling))
+        active = state != "idle" and has_progress and not reduced
+        if not active:
+            self.started = None
+        elif self.started is None:
+            self.started = now
+        elapsed = max(0.0, now - self.started) if active else None
+        settling = self.hover != int(hovered) or self.press != int(pressed)
+        return MotionFrame(elapsed, self.hover, self.press, not reduced and (active or settling))
 
 
-def render_orb(face, status, ctx_pct, hit_pct, palette, output=None, tint=0.0,
+def render_orb(face, ctx_pct, hit_pct, palette, output=None, elapsed=None,
                hover=0.0, pressed=0.0, state="idle"):
-    """Straight-alpha artwork: context outside, cache inside, quiet idle center."""
+    """Straight-alpha artwork; only the filled progress bands carry activity light."""
     output = output or physical_size()
     bg = palette.get("bg", face)
-    image = _material(output, bg).copy()
-    glow, sheen, core, silhouette = _masks(output)
-    active = state != "idle"
-    strength = max(0, min(1, .30 + .62 * tint + .12 * hover - .14 * pressed)) if active else 0
-    image.paste(status, mask=glow.point(lambda value: round(value * strength)))
-    image.paste("#ffffff", mask=sheen.point(lambda value: round(value * (.08 + .16 * hover))))
+    image = Image.new("RGB", (output, output), bg)
+    sheen, core, silhouette = _masks(output)
+    image.paste("#ffffff", mask=sheen.point(lambda value: round(value * .16 * hover)))
     image.paste("#172234", mask=core.point(lambda value: round(value * .12 * pressed)))
-    rings = _ring_layer(output, bg, clamp_percent(ctx_pct), clamp_percent(hit_pct))
+    values = (clamp_percent(ctx_pct), clamp_percent(hit_pct))
+    rings = _ring_layer(output, bg, *values)
     image.paste(rings, mask=rings.getchannel("A"))
+    if state != "idle" and elapsed is not None:
+        for index, value in enumerate(values):
+            if not value:
+                continue
+            mask = _flow_mask(output, index, value, elapsed)
+            light = Image.composite(_light_field(output, index), Image.new("RGB", image.size), mask)
+            image = ImageChops.screen(image, light)
     mark = _mark_layer(output)
     image.paste(mark, mask=mark.getchannel("A"))
     image = image.convert("RGBA")
     image.putalpha(silhouette)
     return image
-
-
-@lru_cache(maxsize=8)
-def _material(output, bg):
-    size = output * RENDER_SCALE
-    light = sum(_rgba(bg)) > 500
-    top = mix_color(bg, "#ffffff", .64 if light else .20)
-    bottom = mix_color(bg, "#6b7c98", .15 if light else .12)
-    image = Image.new("RGB", (size, size))
-    draw = ImageDraw.Draw(image)
-    for y in range(size):
-        draw.line((0, y, size, y), fill=mix_color(top, bottom, y / (size - 1)))
-    return image.resize((output, output), Image.Resampling.LANCZOS)
 
 
 @lru_cache(maxsize=8)
@@ -242,18 +236,14 @@ def _masks(output):
     inset = size * .235
     draw.ellipse((inset, inset, size - 1 - inset, size - 1 - inset), fill=255)
     core = core.resize((output, output), Image.Resampling.LANCZOS)
-    glow = Image.new("L", (output, output))
-    draw = ImageDraw.Draw(glow)
-    draw.ellipse((output * .23, output * .23, output * .77, output * .77), fill=255)
-    glow = ImageChops.multiply(glow.filter(ImageFilter.GaussianBlur(output * .075)), core)
     sheen = Image.new("L", (output, output))
     ImageDraw.Draw(sheen).ellipse((output * .19, output * .16, output * .61, output * .47), fill=255)
     sheen = ImageChops.multiply(sheen.filter(ImageFilter.GaussianBlur(output * .10)), core)
     silhouette = Image.new("L", (size, size))
-    margin = size * .020
+    margin = size * .006
     ImageDraw.Draw(silhouette).ellipse((margin, margin, size - 1 - margin, size - 1 - margin), fill=255)
     silhouette = silhouette.resize((output, output), Image.Resampling.LANCZOS)
-    return glow, sheen, core, silhouette
+    return sheen, core, silhouette
 
 
 @lru_cache(maxsize=16)
@@ -263,11 +253,10 @@ def _ring_layer(output, bg, ctx_pct, hit_pct):
     draw = ImageDraw.Draw(image)
     light = sum(_rgba(bg)) > 500
     values = {"ctx": ctx_pct, "cache": hit_pct}
-    for inset_ratio, width_ratio, key, stages in RING_LAYOUT:
-        inset, width = round(size * inset_ratio), round(size * width_ratio)
+    for (radius, width), (_inset, _width, key, stages) in zip(_ring_geometry(size), RING_LAYOUT):
         track = mix_color(bg, "#66758e" if light else "#b4c2dc", .18)
-        _ring(draw, size, inset, width, 100, (track,) * 3, False)
-        _ring(draw, size, inset, width, values[key], stages, True)
+        _ring(draw, size, radius, width, 100, (track,) * 3, False)
+        _ring(draw, size, radius, width, values[key], stages, True)
     return image.resize((output, output), Image.Resampling.LANCZOS)
 
 
@@ -276,7 +265,9 @@ def _mark_layer(output):
     size = output * RENDER_SCALE
     image = Image.new("RGBA", (size, size))
     draw = ImageDraw.Draw(image)
-    for color, points in logo_polygons((size * .335, size * .335, size * .665, size * .665)):
+    center = (size - 1) / 2
+    half = size * (25.7 / 67) / 2
+    for color, points in logo_polygons((center - half, center - half, center + half, center + half)):
         draw.polygon(points, fill=color)
     return image.resize((output, output), Image.Resampling.LANCZOS)
 
@@ -292,39 +283,166 @@ def physical_size(window=None):
         return ORB_SIZE
 
 
-def _ring(draw, size, inset, width, percent, colors, caps):
+def _ring_geometry(size):
+    widths = tuple(round(size * layout[1]) for layout in RING_LAYOUT)
+    outer = size * .491 - widths[0] / 2
+    inner = outer - sum(widths) / 2
+    return (outer, widths[0]), (inner, widths[1])
+
+
+def _point(size, radius, angle):
+    theta = math.radians(angle - 90)
+    center = (size - 1) / 2
+    return center + radius * math.cos(theta), center + radius * math.sin(theta)
+
+
+def _sector(draw, size, radius, width, low, high, color):
+    half = width / 2
+    draw.polygon((_point(size, radius-half, low), _point(size, radius+half, low),
+                  _point(size, radius+half, high), _point(size, radius-half, high)), fill=color)
+
+
+def _ring(draw, size, radius, width, percent, colors, caps):
     percent = clamp_percent(percent)
     if not percent:
         return
-    box = (inset, inset, size - 1 - inset, size - 1 - inset)
-    total = 360 * percent / 100
-    for step in range(max(1, math.ceil(total))):
-        low, high = step, min(step + 1.15, total)
-        draw.arc(box, -90 + low, -90 + high, fill=_stage_color(colors, low), width=width)
+    total = 3.6 * percent
+    for step in range(math.ceil(total * 2)):
+        low, high = step / 2, min((step + 1) / 2 + .1, total)
+        _sector(draw, size, radius, width, low, high, _stage_color(colors, low))
     if not caps or percent == 100:
         return
-    radius = (size - 1 - 2 * inset - (width - 1)) / 2
-    center = (size - 1) / 2
     cap = (width - 1) / 2
     for angle in (0.0, total):
-        x = center + radius * math.cos(math.radians(-90 + angle))
-        y = center + radius * math.sin(math.radians(-90 + angle))
-        draw.ellipse((x - cap, y - cap, x + cap, y + cap), fill=_stage_color(colors, angle))
+        x, y = _point(size, radius, angle)
+        draw.ellipse((x-cap, y-cap, x+cap, y+cap), fill=_stage_color(colors, angle))
 
 
-def _stage_color(colors, angle, blend=28):
-    """Fixed thirds with a longer cosine-eased hand-off at each boundary."""
-    span = 360 / len(colors)
-    for index in range(1, len(colors)):
-        boundary = span * index
-        distance = angle - boundary
-        if distance < -blend / 2:
-            return colors[index - 1]
-        if distance <= blend / 2:
-            progress = (distance + blend / 2) / blend
-            eased = (1 - math.cos(progress * math.pi)) / 2
-            return mix_color(colors[index - 1], colors[index], eased)
-    return colors[-1]
+def _stage_color(colors, angle):
+    """Whole-band smooth gradients, fixed to capacity rather than current fill."""
+    position = max(0.0, min(1.0, angle / 360)) * (len(colors) - 1)
+    index = min(len(colors) - 2, int(position))
+    amount = position - index
+    return mix_color(colors[index], colors[index+1], amount * amount * (3 - 2 * amount))
+
+
+@lru_cache(maxsize=16)
+def _band_gate(output, index):
+    radius, width = _ring_geometry(output * RENDER_SCALE)[index]
+    radius, half = radius / RENDER_SCALE, width / RENDER_SCALE / 2
+    center = (output - 1) / 2
+    image = Image.new("L", (output, output))
+    pixels = image.load()
+    offsets = (-.375, -.125, .125, .375)
+    for y in range(output):
+        for x in range(output):
+            if abs(math.hypot(x-center, y-center) - radius) > half + .8:
+                continue
+            count = sum(abs(math.hypot(x+dx-center, y+dy-center) - radius) <= half
+                        for dx in offsets for dy in offsets)
+            pixels[x, y] = round(255 * count / 16)
+    return image
+
+
+@lru_cache(maxsize=32)
+def _progress_mask(output, index, value):
+    size = output * RENDER_SCALE
+    mask = Image.new("L", (size, size))
+    radius, width = _ring_geometry(size)[index]
+    _ring(ImageDraw.Draw(mask), size, radius, width, value, ("#ffffff",) * 3, True)
+    mask = mask.resize((output, output), Image.Resampling.LANCZOS)
+    return ImageChops.multiply(mask, _band_gate(output, index))
+
+
+@lru_cache(maxsize=16)
+def _light_field(output, index):
+    size = output * RENDER_SCALE
+    image = Image.new("RGB", (size, size))
+    draw = ImageDraw.Draw(image)
+    radius, width = _ring_geometry(size)[index]
+    for step in range(720):
+        angle = step / 2
+        color = _rgba(_stage_color(RING_LAYOUT[index][3], angle))
+        hue, _saturation, _value = colorsys.rgb_to_hsv(*(c / 255 for c in color))
+        emission = tuple(round(c * 255) for c in colorsys.hsv_to_rgb(hue, .20, 1))
+        _sector(draw, size, radius, width+12, angle, angle+.7, emission)
+    return image.resize((output, output), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=8)
+def _flow_samples(output, index):
+    """Cache geometry in 1° buckets; a frame evaluates only its short lit arc."""
+    size = output * 3
+    radius, width = _ring_geometry(output * RENDER_SCALE)[index]
+    radius, half = radius / 2, width / 4
+    center = (size - 1) / 2
+    buckets = [[] for _ in range(360)]
+    for y in range(size):
+        for x in range(size):
+            v = (math.hypot(x-center, y-center) - radius) / half
+            if abs(v) > 1.035:
+                continue
+            angle = (math.degrees(math.atan2(y-center, x-center)) + 90) % 360
+            radial = .72 + .28 * math.sqrt(max(0, 1 - min(1, abs(v))))
+            buckets[int(angle)].append((x, y, angle, math.radians(angle), v, radial))
+    return tuple(tuple(bucket) for bucket in buckets)
+
+
+def _flow_head(elapsed, value, index):
+    span = value * 3.6
+    position = (elapsed * FLOW_SPEEDS[index] + (.37 * span if index else 0)) % span
+    return position if index == 0 else span - position
+
+
+def _flow_decay(age):
+    age = max(0.0, min(1.0, age))
+    base = 1 - age ** 3 * (10 + age * (-15 + 6 * age))
+    # Narrow the near-peak shoulder without cutting off the low-energy wake.
+    return base * (.68 + .32 * math.exp(-(age / .16) ** 2))
+
+
+def _flow_texture(angle, across, birth_seconds):
+    tau = (birth_seconds % 15) / 15 * math.tau
+    warp = math.sin(angle*7 + across*3.1 - tau*4) + .5 * math.sin(angle*13 - across*4.2 + tau*3)
+    f1 = math.sin(angle*23 + across*5 + warp*1.4 - tau*6)
+    f2 = math.sin(angle*17 - across*6.3 + warp*.8 + tau*5)
+    return .84 + .16 * math.exp(-abs(f1 + f2*.62) / .15)
+
+
+def _flow_mask(output, index, value, elapsed):
+    value = clamp_percent(value)
+    if not value:
+        return Image.new("L", (output, output))
+    span = value * 3.6
+    head = _flow_head(elapsed, value, index)
+    endpoint = 1 if value == 100 else min(1, head/14, (span-head)/14)
+    endpoint = .5 - .5 * math.cos(math.pi * max(0, endpoint))
+    tail = max(.001, min(94, span*.72)) * .25
+    front = max(.5, min(6.2, span*.08)) * .25 * .60
+    direction = 1 if index == 0 else -1
+    low, high = (head-tail, head+front*3) if index == 0 else (head-front*3, head+tail)
+    mask = Image.new("L", (output*3, output*3))
+    pixels = mask.load()
+    buckets = _flow_samples(output, index)
+    for step in range(math.floor(low), math.ceil(high)):
+        if value != 100 and not 0 <= step < 360:
+            continue
+        for x, y, angle, radians, across, radial in buckets[step % 360]:
+            distance = direction * (head - angle)
+            if value == 100:
+                distance = (distance + 180) % 360 - 180
+            if distance >= tail or distance < -front*3:
+                continue
+            fade = _flow_decay(distance/tail) if distance >= 0 else math.exp(-.5*(distance/front)**2)
+            # Hold the texture at its emission time: birth brightness matches
+            # the front, then only its shared envelope fades, with no flicker.
+            birth = elapsed - distance / FLOW_SPEEDS[index]
+            energy = .92 * fade * _flow_texture(radians, across, birth) * radial * endpoint
+            pixels[x, y] = round(255 * energy)
+    mask = mask.resize((output, output), Image.Resampling.LANCZOS)
+    bloom = mask.filter(ImageFilter.GaussianBlur(output/67*.52))
+    mask = ImageChops.add(mask, bloom.point(lambda a: round(a*.08)))
+    return ImageChops.multiply(mask, _progress_mask(output, index, value))
 
 
 SUMMARY_COLORS = {

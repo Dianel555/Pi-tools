@@ -1717,7 +1717,7 @@ segments = summary_segments({
 text = "".join(value for value, _tag in segments)
 assert "openai 🔒" in text and "Context 100.0%" in text and "Cache 0.0%" in text
 assert "file.py" not in text
-image = render_orb("#1a1b26", "#7dcfff", 25, 50, {}, 120, 0.5)
+image = render_orb("#1a1b26", 25, 50, {}, 120, 0.5)
 assert image.size == (120, 120)
 assert image.mode == "RGBA"
 assert image.getpixel((0, 0))[3] == 0
