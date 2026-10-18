@@ -59,6 +59,7 @@ test("rewind keeps restore before tree navigation", async () => {
 test("rewind opens its tree picker before waiting for an active agent", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workspace-history-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-workspace-history-agent-"));
   let rewind:
     | {
         handler(
@@ -69,7 +70,6 @@ test("rewind opens its tree picker before waiting for an active agent", async ()
     | undefined;
 
   try {
-    const agentDir = join(cwd, "agent");
     await mkdir(join(cwd, ".pi"), { recursive: true });
     await mkdir(agentDir, { recursive: true });
     await writeFile(
@@ -89,6 +89,7 @@ test("rewind opens its tree picker before waiting for an active agent", async ()
     const calls: string[] = [];
     await rewind.handler("", {
       cwd,
+      isProjectTrusted: () => true,
       waitForIdle: async () => {
         calls.push("idle");
       },
@@ -114,6 +115,7 @@ test("rewind opens its tree picker before waiting for an active agent", async ()
       process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     }
     await rm(cwd, { recursive: true, force: true });
+    await rm(agentDir, { recursive: true, force: true });
   }
 });
 

@@ -88,6 +88,7 @@ function contextFor(cwd: string, sessionId: string): ExtensionCommandContext {
   const entries = [baselineEntry];
   return {
     cwd,
+    isProjectTrusted: () => true,
     sessionManager: {
       getSessionId: () => sessionId,
       getEntries: () => entries,

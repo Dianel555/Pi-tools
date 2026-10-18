@@ -11,6 +11,7 @@ import {
 import {
   access,
   appendFile,
+  lstat,
   mkdir,
   readFile,
   realpath,
@@ -41,7 +42,6 @@ const DEFAULT_MAX_SCAN_FILES = 20_000;
 const DEFAULT_MAX_SCAN_DIRS = 3_000;
 const DEFAULT_MAX_SCAN_MS = 5_000;
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;
-const SHADOW_REPO_LOCK_STALE_MS = 15_000;
 const ACTIVE_SESSION_HEARTBEAT_MS = 10_000;
 const ACTIVE_SESSION_STALE_MS = 120_000;
 const STORAGE_LOCK_HEARTBEAT_MS = 10_000;
@@ -107,8 +107,9 @@ interface RedoState {
 interface RuntimeState {
   pendingTurnId?: string;
   pendingBeforeCommit?: string;
+  pendingUserEntryId?: string;
   pendingPromptText?: string;
-  internalNavigation?: "undo" | "redo";
+  customRun?: boolean;
   cachedSettings?: WorkspaceHistorySettings;
   cachedPaths?: WorkspaceStoragePaths;
   cleanupPromise?: Promise<void>;
@@ -131,7 +132,6 @@ interface RuntimeState {
   beforeSnapshotPromise?: Promise<void>;
   turnSnapshots?: TurnSnapshotState;
   disabledNoticeReason?: string;
-  lastExcludedWorkspacePaths?: string[];
   initializationNoticeShown?: boolean;
 }
 
@@ -301,28 +301,8 @@ async function waitForShadowRepoIndexLock(
     await sleep(200);
   }
 
-  // Final attempt: force remove stale lock (handles Windows file locking)
-  await fsRm(lockPath, { force: true }).catch(() => undefined);
-  return !(await exists(lockPath));
-}
-
-async function clearStaleShadowRepoIndexLock(
-  ctx: ExtensionContext,
-  state?: RuntimeState,
-): Promise<boolean> {
-  const paths = await getWorkspaceStoragePaths(ctx, state);
-  const lockPath = path.join(paths.shadowGitDir, "index.lock");
-
-  if (!(await exists(lockPath))) {
-    return false;
-  }
-
-  const lockStat = await stat(lockPath).catch(() => undefined);
-  if (lockStat && Date.now() - lockStat.mtimeMs <= SHADOW_REPO_LOCK_STALE_MS) {
-    return false;
-  }
-
-  await fsRm(lockPath, { force: true }).catch(() => undefined);
+  // Git's lock has no owner identity: neither its age nor a timeout proves death.
+  // Leave crash leftovers for explicit recovery after the owner is checked.
   return !(await exists(lockPath));
 }
 
@@ -415,20 +395,10 @@ async function pathExists(filePath: string): Promise<boolean> {
 }
 
 async function hasProjectMarker(cwd: string): Promise<boolean> {
-  let current = await realpath(cwd).catch(() => path.resolve(cwd));
-  for (;;) {
-    for (const marker of PROJECT_MARKER_FILES) {
-      if (await pathExists(path.join(current, marker))) {
-        return true;
-      }
-    }
-
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return false;
-    }
-    current = parent;
+  for (const marker of PROJECT_MARKER_FILES) {
+    if (await pathExists(path.join(cwd, marker))) return true;
   }
+  return false;
 }
 
 async function readSettingsFile(
@@ -448,7 +418,7 @@ async function loadWorkspaceHistorySettings(
   const projectSettingsPath = path.join(ctx.cwd, ".pi", "settings.json");
   const merged = deepMerge(
     await readSettingsFile(globalSettingsPath),
-    await readSettingsFile(projectSettingsPath),
+    ctx.isProjectTrusted() ? await readSettingsFile(projectSettingsPath) : {},
   );
   const raw = merged.workspaceHistory;
   const config =
@@ -493,6 +463,37 @@ async function loadWorkspaceHistorySettings(
   };
 }
 
+async function resolveStoragePath(filePath: string): Promise<string> {
+  try {
+    return await realpath(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const parent = path.dirname(filePath);
+    if (parent === filePath) throw error;
+    return path.join(await resolveStoragePath(parent), path.basename(filePath));
+  }
+}
+
+async function isStorageOutsideWorkspace(
+  ctx: ExtensionContext,
+  settings: WorkspaceHistorySettings,
+): Promise<boolean> {
+  try {
+    const cwd = await realpath(ctx.cwd);
+    const storage = await resolveStoragePath(settings.storageDir);
+    const contains = (parent: string, child: string): boolean => {
+      const relative = path.relative(parent, child);
+      return relative === "" || (
+        !path.isAbsolute(relative) && relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`)
+      );
+    };
+    return !contains(cwd, storage) && !contains(storage, cwd);
+  } catch {
+    return false;
+  }
+}
+
 async function evaluateWorkspaceHistoryAvailability(
   ctx: ExtensionContext,
   state?: RuntimeState,
@@ -500,7 +501,12 @@ async function evaluateWorkspaceHistoryAvailability(
   const settings = await getWorkspaceHistorySettings(ctx, state);
   let availability: WorkspaceHistoryAvailability;
 
-  if (settings.enabled === false) {
+  if (!(await isStorageOutsideWorkspace(ctx, settings))) {
+    availability = {
+      enabled: false,
+      reason: "storageDir must not overlap the workspace (including symlinks)",
+    };
+  } else if (settings.enabled === false) {
     availability = { enabled: false, reason: "disabled by configuration" };
   } else if (settings.enabled === true) {
     availability = { enabled: true };
@@ -527,19 +533,6 @@ async function evaluateWorkspaceHistoryAvailability(
       !(await hasProjectMarker(resolvedCwd))
     ) {
       availability = { enabled: false, reason: "no project marker found" };
-    } else if (
-      !(await pathExists(path.join(resolvedCwd, "package.json"))) &&
-      !(await pathExists(path.join(resolvedCwd, ".git")))
-    ) {
-      if (settings.requireProjectMarker === false) {
-        availability = { enabled: true };
-      } else {
-        availability = {
-          enabled: false,
-          reason:
-            "no project marker found; set workspaceHistory.enabled or workspaceHistory.requireProjectMarker to override",
-        };
-      }
     } else {
       availability = { enabled: true };
     }
@@ -566,6 +559,9 @@ async function buildWorkspaceStoragePaths(
   ctx: ExtensionContext,
   settings: WorkspaceHistorySettings,
 ): Promise<WorkspaceStoragePaths> {
+  if (!(await isStorageOutsideWorkspace(ctx, settings))) {
+    throw new Error("storageDir must not overlap the workspace (including symlinks)");
+  }
   const resolvedRealpath = await realpath(ctx.cwd).catch(() =>
     path.resolve(ctx.cwd),
   );
@@ -942,30 +938,19 @@ async function isSessionActive(
   }
 }
 
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string,
-): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return promise;
+async function execGitCommand(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  args: string[],
+  state?: RuntimeState,
+): Promise<Awaited<ReturnType<ExtensionAPI["exec"]>>> {
+  const timeout = await getGitTimeoutMs(ctx, state);
+  // Pi terminates the process tree; a Promise.race would leave Git mutating files.
+  const result = await pi.exec("git", args, { cwd: ctx.cwd, timeout });
+  if (result.killed) {
+    throw new Error(`git ${args[0] ?? "command"} timed out or was terminated (${timeout}ms)`);
   }
-
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<T>((_, reject) => {
-    timeoutHandle = setTimeout(
-      () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
-      timeoutMs,
-    );
-  });
-
-  try {
-    return await Promise.race([promise, timeoutPromise]);
-  } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-    }
-  }
+  return result;
 }
 
 async function getGitTimeoutMs(
@@ -1122,14 +1107,8 @@ async function isBareShadowGitDir(
   gitDir: string,
   state?: RuntimeState,
 ): Promise<boolean> {
-  const result = await withTimeout(
-    pi.exec(
-      "git",
-      ["--git-dir", gitDir, "rev-parse", "--is-bare-repository"],
-      { cwd: ctx.cwd },
-    ),
-    await getGitTimeoutMs(ctx, state),
-    "git shadow repo validation",
+  const result = await execGitCommand(
+    pi, ctx, ["--git-dir", gitDir, "rev-parse", "--is-bare-repository"], state,
   );
   return result.code === 0 && result.stdout.trim() === "true";
 }
@@ -1144,21 +1123,10 @@ async function isReusableShadowGitDir(
     return false;
   }
 
-  const result = await withTimeout(
-    pi.exec(
-      "git",
-      [
-        "--git-dir",
-        gitDir,
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        "HEAD^{commit}",
-      ],
-      { cwd: ctx.cwd },
-    ),
-    await getGitTimeoutMs(ctx, state),
-    "git reusable shadow repo validation",
+  const result = await execGitCommand(
+    pi, ctx,
+    ["--git-dir", gitDir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    state,
   );
   return result.code === 0;
 }
@@ -1488,8 +1456,9 @@ async function getSnapshotIgnoreMatcher(
 async function listExcludedWorkspacePaths(
   ctx: ExtensionContext,
   state?: RuntimeState,
+  originalMatcher?: Ignore,
 ): Promise<string[]> {
-  const matcher = await getSnapshotIgnoreMatcher(ctx, state);
+  const matcher = originalMatcher ?? await getSnapshotIgnoreMatcher(ctx, state);
   const budget = await getScanBudget(ctx, state);
   const startedAt = Date.now();
   let scannedFiles = 0;
@@ -1551,7 +1520,10 @@ async function logLine(
   line: string,
   state?: RuntimeState,
 ): Promise<void> {
-  if (!isWorkspaceHistoryLoggingEnabled()) {
+  if (
+    !isWorkspaceHistoryLoggingEnabled() ||
+    !(await isStorageOutsideWorkspace(ctx, await getWorkspaceHistorySettings(ctx, state)))
+  ) {
     return;
   }
 
@@ -1626,17 +1598,11 @@ async function execGit(
   preserveStdout = false,
 ): Promise<string> {
   const state = undefined;
-  const timeoutMs = await getGitTimeoutMs(ctx, state);
   const paths = await getWorkspaceStoragePaths(ctx, state);
   const usesShadowGitDir =
     args.includes("--git-dir") && args.includes(paths.shadowGitDir);
   const startedAt = Date.now();
-  const runGit = () =>
-    withTimeout(
-      pi.exec("git", args, { cwd: ctx.cwd }),
-      timeoutMs,
-      `git ${args[0] ?? "command"}`,
-    );
+  const runGit = () => execGitCommand(pi, ctx, args, state);
   if (usesShadowGitDir) {
     await logLine(ctx, `git start ${summarizeGitArgs(args)}`, state);
     await waitForShadowRepoIndexLock(ctx, state);
@@ -1647,8 +1613,7 @@ async function execGit(
     if (
       usesShadowGitDir &&
       output.includes("index.lock") &&
-      ((await waitForShadowRepoIndexLock(ctx, state)) ||
-        (await clearStaleShadowRepoIndexLock(ctx, state)))
+      (await waitForShadowRepoIndexLock(ctx, state))
     ) {
       const retry = await runGit();
       if (retry.code === 0) {
@@ -1660,7 +1625,7 @@ async function execGit(
         return preserveStdout ? retry.stdout : retry.stdout.trim();
       }
       throw new Error(
-        `git ${args.join(" ")} failed after clearing stale index.lock: ${retry.stderr || retry.stdout}`,
+        `git ${args.join(" ")} failed after waiting for index.lock: ${retry.stderr || retry.stdout}`,
       );
     }
     throw new Error(`git ${args.join(" ")} failed: ${output}`);
@@ -1802,9 +1767,6 @@ async function pruneShadowIndexForIgnoreChanges(
     state,
   );
   await removeExcludedPathsFromShadowIndex(pi, ctx, excludedPaths, state);
-  if (state) {
-    state.lastExcludedWorkspacePaths = excludedPaths;
-  }
   await logLine(
     ctx,
     `prune ignored paths done ${elapsedMs(startedAt)}ms count=${excludedPaths.length}`,
@@ -1837,23 +1799,10 @@ async function hasWorkspaceChanges(
   await assertWorkspaceHistoryEnabled(ctx, state, "hasWorkspaceChanges");
   await ensureShadowRepo(pi, ctx, state);
 
-  const statusResult = await withTimeout(
-    pi.exec(
-      "git",
-      await gitArgs(
-        ctx,
-        state,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--",
-        ".",
-      ),
-      { cwd: ctx.cwd },
-    ),
-    await getGitTimeoutMs(ctx, state),
-    "git status",
+  const statusResult = await execGitCommand(
+    pi, ctx,
+    await gitArgs(ctx, state, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."),
+    state,
   );
   if (statusResult.code !== 0) {
     throw new Error(
@@ -1877,12 +1826,8 @@ async function getHeadCommit(
 ): Promise<string | undefined> {
   await assertWorkspaceHistoryEnabled(ctx, state, "getHeadCommit");
   await ensureShadowRepo(pi, ctx, state);
-  const result = await withTimeout(
-    pi.exec("git", await gitArgs(ctx, state, "rev-parse", "--verify", "HEAD"), {
-      cwd: ctx.cwd,
-    }),
-    await getGitTimeoutMs(ctx, state),
-    "git rev-parse",
+  const result = await execGitCommand(
+    pi, ctx, await gitArgs(ctx, state, "rev-parse", "--verify", "HEAD"), state,
   );
   return result.code === 0 ? result.stdout.trim() : undefined;
 }
@@ -2120,53 +2065,43 @@ export function collapseCleanExcludeGuards(
   return { guards: roots, dropped };
 }
 
-/**
- * Excluded paths that `reset --hard <commit>` could still write to: anything the
- * target commit materializes, plus anything the *current index* tracks (that one
- * gets deleted rather than overwritten). Callers that skip
- * `pruneShadowIndexForIgnoreChanges` — the rollback path — rely on the second set.
- */
-async function selectPathsNeedingBackup(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  commit: string,
-  excludedPaths: string[],
-  state?: RuntimeState,
-): Promise<string[]> {
-  if (excludedPaths.length === 0) {
-    return [];
-  }
-  // Fail open: if git cannot tell us what is at risk, back up everything.
-  const atRisk = await Promise.all([
-    listCommitTreePaths(pi, ctx, commit, state).catch(() => undefined),
-    listIndexedPaths(pi, ctx, state).catch(() => undefined),
-  ]);
-  if (atRisk.some((paths) => paths === undefined)) {
-    return excludedPaths;
-  }
-  return selectPathsTrackedInCommit(excludedPaths, atRisk.flat() as string[]);
-}
-
 async function restoreSnapshotCommit(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   commit: string,
   state?: RuntimeState,
+  rollbackCommit?: string,
+  originalMatcher?: Ignore,
 ): Promise<void> {
   await assertWorkspaceHistoryEnabled(ctx, state, "restoreSnapshotCommit");
   await ensureShadowRepo(pi, ctx, state);
-  const excludedPaths = state?.lastExcludedWorkspacePaths ?? [];
-  // `clean -fd` (no -x) and info/exclude already protect ignored paths, so only paths
-  // `reset --hard` could actually touch need a backup round-trip.
-  // ponytail: whole-directory copy; a 500MB node_modules in the commit tree still costs
-  // a full cp. Narrow to the individual tracked paths if that ever shows up in practice.
-  const protectedPaths = await selectPathsNeedingBackup(
-    pi,
-    ctx,
-    commit,
-    excludedPaths,
-    state,
-  );
+  const matcher = originalMatcher ?? await getSnapshotIgnoreMatcher(ctx, state);
+  const [diskExcludes, targetPaths, indexPaths] = await Promise.all([
+    listExcludedWorkspacePaths(ctx, state, matcher),
+    listCommitTreePaths(pi, ctx, commit, state),
+    listIndexedPaths(pi, ctx, state),
+  ]);
+  // Also protect excluded paths that are currently absent: reset may recreate them.
+  const atRisk = [...targetPaths, ...indexPaths];
+  const excludedPaths = [...diskExcludes];
+  for (const relativePath of atRisk) {
+    const segments = normalizeSnapshotPath(relativePath).split("/");
+    for (let length = 1; length <= segments.length; length++) {
+      const candidate = segments.slice(0, length).join("/");
+      if (
+        matcher.ignores(candidate + (length < segments.length ? "/" : "")) ||
+        isWindowsReservedSnapshotPath(candidate)
+      ) {
+        excludedPaths.push(candidate);
+        break;
+      }
+    }
+  }
+  // Whole-directory copy preserves ignored siblings too; narrow only if large
+  // historical ignored trees prove costly, without weakening absence protection.
+  const protectedPaths = collapseCleanExcludeGuards(
+    selectPathsTrackedInCommit(excludedPaths, atRisk), Infinity,
+  ).guards;
   const cleanGuards = collapseCleanExcludeGuards(excludedPaths);
   await logLine(
     ctx,
@@ -2177,63 +2112,96 @@ async function restoreSnapshotCommit(
     (await getWorkspaceStoragePaths(ctx, state)).sessionRoot,
     `excluded-backup-${Date.now()}-${Math.random().toString(36).slice(2)}`,
   );
+  const backedUpPaths = new Set<string>();
+  let workspaceTouched = false;
+  let exclusionsRestored = false;
+  let retainBackup = false;
+  async function resetAndClean(targetCommit: string): Promise<void> {
+    await execGit(pi, ctx, await gitArgs(ctx, state, "reset", "--hard", targetCommit));
+    if (state) state.lastKnownShadowHead = targetCommit;
+    await execGit(pi, ctx, await gitArgs(
+      ctx, state, "clean", "-fd",
+      // Guard the full excluded set, including ignored siblings outside the backup.
+      ...cleanGuards.guards.flatMap((relativePath) => ["-e", relativePath]),
+      "--", ".",
+    ));
+  }
   try {
     for (const relativePath of protectedPaths) {
       const source = path.join(ctx.cwd, relativePath);
-      if (!(await exists(source))) {
-        continue;
+      try {
+        await lstat(source); // Includes dangling symlinks; access() does not.
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
       }
       const target = path.join(excludedBackupDir, relativePath);
       await fsMkdir(path.dirname(target), { recursive: true });
       await cp(source, target, {
-        recursive: true,
-        force: true,
-        errorOnExist: false,
-      }).catch(() => undefined);
-    }
-
-    await execGit(
-      pi,
-      ctx,
-      await gitArgs(ctx, state, "reset", "--hard", commit),
-    );
-    if (state) {
-      state.lastKnownShadowHead = commit;
-    }
-    await execGit(
-      pi,
-      ctx,
-      await gitArgs(
-        ctx,
-        state,
-        "clean",
-        "-fd",
-        // Guard every excluded path, not just the backed-up subset: these are the
-        // last line of defence if info/exclude ever goes out of sync. Collapsed to
-        // ancestor roots so the guard set cannot overflow argv.
-        ...cleanGuards.guards.flatMap((relativePath) => ["-e", relativePath]),
-        "--",
-        ".",
-      ),
-    );
-
-    for (const relativePath of protectedPaths) {
-      const source = path.join(excludedBackupDir, relativePath);
-      if (!(await exists(source))) {
-        continue;
-      }
-      const target = path.join(ctx.cwd, relativePath);
-      await fsMkdir(path.dirname(target), { recursive: true });
-      await cp(source, target, {
-        recursive: true,
-        force: true,
-        errorOnExist: false,
+        recursive: true, force: true, errorOnExist: false, verbatimSymlinks: true,
       });
+      backedUpPaths.add(relativePath);
+    }
+
+    // Only start mutating after every required backup has succeeded. Rollback
+    // shares this backup and ignore policy even when reset rewrites .gitignore.
+    workspaceTouched = true;
+    async function recoverExclusions(): Promise<string[]> {
+      const errors: string[] = [];
+      for (const relativePath of protectedPaths) {
+        try {
+          const source = path.join(excludedBackupDir, relativePath);
+          const target = path.join(ctx.cwd, relativePath);
+          await fsRm(target, { recursive: true, force: true });
+          if (backedUpPaths.has(relativePath)) {
+            await fsMkdir(path.dirname(target), { recursive: true });
+            await cp(source, target, {
+              recursive: true, force: true, errorOnExist: false, verbatimSymlinks: true,
+            });
+          }
+        } catch (error) {
+          errors.push(`${relativePath}: ${String(error)}`);
+        }
+      }
+      exclusionsRestored = errors.length === 0;
+      if (!exclusionsRestored) retainBackup = true;
+      return errors;
+    }
+
+    let failure: unknown;
+    try {
+      await resetAndClean(commit);
+    } catch (error) {
+      failure = error;
+    }
+    const recoveryErrors = await recoverExclusions();
+    if (recoveryErrors.length > 0) {
+      failure = new Error(
+        `${failure ? `${String(failure)}; ` : ""}excluded-path recovery failed: ${recoveryErrors.join("; ")}`,
+      );
+    }
+    if (failure && rollbackCommit) {
+      // Copy-back is part of the transaction too. Reuse the original backup;
+      // a fresh backup here could capture partially recovered historical files.
+      try {
+        await resetAndClean(rollbackCommit);
+      } catch (rollbackError) {
+        failure = new Error(`${String(failure)}; rollback failed: ${String(rollbackError)}`);
+      }
+      const rollbackRecoveryErrors = await recoverExclusions();
+      if (rollbackRecoveryErrors.length > 0) {
+        failure = new Error(`${String(failure)}; excluded-path rollback failed: ${rollbackRecoveryErrors.join("; ")}`);
+      }
+    }
+    if (failure) {
+      throw new Error(
+        `${String(failure)}${rollbackCommit ? `; previous tracked files in shadow commit ${rollbackCommit}` : ""}${retainBackup ? `; backup retained at ${excludedBackupDir}` : ""}`,
+      );
     }
   } finally {
-    await fsRm(excludedBackupDir, { recursive: true, force: true }).catch(
-      () => undefined,
-    );
+    if (!retainBackup && (!workspaceTouched || exclusionsRestored)) {
+      await fsRm(excludedBackupDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -2255,23 +2223,13 @@ async function restoreSnapshotCommitSafely(
     state,
   );
 
-  try {
-    await restoreSnapshotCommit(pi, ctx, targetCommit, state);
-  } catch (error) {
-    // The restore itself failed, so the workspace is half-written: roll back.
-    try {
-      await restoreSnapshotCommit(pi, ctx, rollbackCommit, state);
-    } catch (rollbackError) {
-      throw new Error(
-        `restore failed: ${String(error)}; rollback failed: ${String(rollbackError)}`,
-      );
-    }
-    throw error;
-  }
+  await runSerializedSnapshotWrite(state, () =>
+    restoreSnapshotCommit(pi, ctx, targetCommit, state, rollbackCommit),
+  );
 
   // Restore succeeded; the files are on disk. Metadata/cleanup are best-effort —
   // a failure here (e.g. a stale ctx after /reload) must not trigger the rollback
-  // above, which would silently undo a completed restore.
+  // transaction, which would silently undo a completed restore.
   await touchWorkspaceAndSessionMeta(ctx, state).catch(() => undefined);
   scheduleCleanup(ctx, state);
   return rollbackCommit;
@@ -2491,7 +2449,12 @@ function extractUserText(entry: SessionEntry | undefined): string | undefined {
     return undefined;
   }
 
-  const message = entry.message;
+  return extractUserPrompt(entry.message);
+}
+
+function extractUserPrompt(
+  message: SessionMessageEntry["message"],
+): string | undefined {
   if (message.role !== "user") {
     return undefined;
   }
@@ -2752,7 +2715,8 @@ function findBeforeSnapshotForUserEntry(
 function findNearestSnapshotOnChain(
   ctx: ExtensionContext,
   startId: string | null | undefined,
-): CustomEntry<WorkspaceSnapshot> | undefined {
+  state?: RuntimeState,
+): WorkspaceSnapshot | CustomEntry<WorkspaceSnapshot> | undefined {
   let currentId = startId ?? null;
   while (currentId) {
     const entry: SessionEntry | undefined =
@@ -2763,6 +2727,10 @@ function findNearestSnapshotOnChain(
     if (isSnapshotEntry(entry)) {
       return entry;
     }
+    // Custom runs and tool results can leave an unanchored leaf. The nearest
+    // recorded turn is newer than an older baseline on that same parent chain.
+    const turnSnapshot = findAfterSnapshotForMessageAnchor(ctx, entry, state);
+    if (turnSnapshot) return turnSnapshot;
     currentId = entry.parentId;
   }
   return undefined;
@@ -2785,13 +2753,13 @@ function resolveSnapshotForTreeTarget(
   if (isUserMessageEntry(target)) {
     return (
       findBeforeSnapshotForUserEntry(target.id, state) ??
-      findNearestSnapshotOnChain(ctx, target.parentId)
+      findNearestSnapshotOnChain(ctx, target.parentId, state)
     );
   }
 
   return (
     findAfterSnapshotForMessageAnchor(ctx, target, state) ??
-    findNearestSnapshotOnChain(ctx, targetId)
+    findNearestSnapshotOnChain(ctx, targetId, state)
   );
 }
 
@@ -2855,14 +2823,8 @@ async function isWorkspaceDirtyAgainstCommit(
     return changed;
   }
 
-  const diffResult = await withTimeout(
-    pi.exec(
-      "git",
-      await gitArgs(ctx, state, "diff", "--quiet", commit, "--", "."),
-      { cwd: ctx.cwd },
-    ),
-    await getGitTimeoutMs(ctx, state),
-    "git diff",
+  const diffResult = await execGitCommand(
+    pi, ctx, await gitArgs(ctx, state, "diff", "--quiet", commit, "--", "."), state,
   );
 
   if (diffResult.code === 1) {
@@ -2875,23 +2837,10 @@ async function isWorkspaceDirtyAgainstCommit(
     );
   }
 
-  const untrackedResult = await withTimeout(
-    pi.exec(
-      "git",
-      await gitArgs(
-        ctx,
-        state,
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        ".",
-      ),
-      { cwd: ctx.cwd },
-    ),
-    await getGitTimeoutMs(ctx, state),
-    "git ls-files --others",
+  const untrackedResult = await execGitCommand(
+    pi, ctx,
+    await gitArgs(ctx, state, "ls-files", "--others", "--exclude-standard", "-z", "--", "."),
+    state,
   );
 
   if (untrackedResult.code !== 0) {
@@ -2916,10 +2865,11 @@ async function isWorkspaceDirtyAgainstSnapshot(
   state?: RuntimeState,
 ): Promise<boolean> {
   const snapshotData = getResolvedSnapshotData(snapshot);
-  if (!snapshotData) {
-    return false;
-  }
-  return isWorkspaceDirtyAgainstCommit(pi, ctx, snapshotData.commit, state);
+  // Undoing the first user entry leaves a null leaf, but Git still records the
+  // restored baseline. Never interpret a missing tree node as a clean workspace.
+  const commit = snapshotData?.commit ?? state?.lastKnownShadowHead ??
+    await getHeadCommit(pi, ctx, state);
+  return commit ? isWorkspaceDirtyAgainstCommit(pi, ctx, commit, state) : false;
 }
 
 async function restoreResolvedSnapshot(
@@ -3329,9 +3279,10 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     ).catch(() => undefined);
     state.pendingTurnId = undefined;
     state.pendingBeforeCommit = undefined;
+    state.pendingUserEntryId = undefined;
     state.pendingPromptText = undefined;
     state.pendingBeforeSnapshotPrompt = undefined;
-    state.internalNavigation = undefined;
+    state.customRun = false;
     state.initialSnapshotCommit = undefined;
     state.warmedBaselineCommit = undefined;
     state.baselineWarmupTimer = undefined;
@@ -3375,7 +3326,13 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
 
   pi.on("input", async (event, ctx) => {
     const state = getState(ctx);
-    if (event.source === "extension" || isSlashCommandPrompt(event.text)) {
+    // Queued input does not belong to the currently executing assistant turn.
+    // Capture it when Pi actually delivers its user message, not at enqueue time.
+    if (
+      event.source === "extension" ||
+      isSlashCommandPrompt(event.text) ||
+      !ctx.isIdle()
+    ) {
       return { action: "continue" };
     }
     if (!(await ensureWorkspaceHistoryAvailable(ctx, state, "input"))) {
@@ -3393,9 +3350,49 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     return { action: "continue" };
   });
 
+  pi.on("message_start", async (event, ctx) => {
+    if (event.message.role !== "user" && event.message.role !== "assistant") {
+      return;
+    }
+    const state = getState(ctx);
+    if (event.message.role === "assistant" && state.customRun) {
+      return;
+    }
+    if (!(await ensureWorkspaceHistoryAvailable(ctx, state, "message_start"))) {
+      return;
+    }
+    if (event.message.role === "user") {
+      state.customRun = false;
+      state.pendingPromptText = extractUserPrompt(event.message);
+      await ensureBeforeSnapshotForTurn(ctx, state, state.pendingPromptText);
+      return;
+    }
+
+    // User messages are persisted after their message_end hooks. By the first
+    // assistant token their real entry ID is available, including queued input.
+    const userEntry = findLatestUserMessageOnBranch(ctx);
+    if (!userEntry) {
+      return;
+    }
+    state.pendingPromptText = extractUserText(userEntry);
+    await ensureBeforeSnapshotForTurn(ctx, state, state.pendingPromptText);
+    state.pendingUserEntryId = userEntry.id;
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
     const startedAt = Date.now();
     const state = getState(ctx);
+    state.customRun = false;
+    if (!("prompt" in event)) {
+      // Custom-message runs have no user entry to anchor undo/redo snapshots to.
+      // Their edits remain protected by the dirty guard until the next checkpoint.
+      state.customRun = true;
+      state.pendingTurnId = undefined;
+      state.pendingBeforeCommit = undefined;
+      state.pendingUserEntryId = undefined;
+      state.pendingPromptText = undefined;
+      return;
+    }
     await logLine(ctx, "before_agent_start begin", state).catch(
       () => undefined,
     );
@@ -3420,7 +3417,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     if (!(await ensureWorkspaceHistoryAvailable(ctx, state, "turn_start"))) {
       return;
     }
-    if (isSlashCommandPrompt(state.pendingPromptText)) {
+    if (state.customRun || isSlashCommandPrompt(state.pendingPromptText)) {
       return;
     }
     await ensureBeforeSnapshotForTurn(ctx, state, state.pendingPromptText);
@@ -3433,10 +3430,16 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       if (!(await ensureWorkspaceHistoryAvailable(ctx, state, "turn_end"))) {
         state.pendingTurnId = undefined;
         state.pendingBeforeCommit = undefined;
+        state.pendingUserEntryId = undefined;
         state.pendingPromptText = undefined;
         return;
       }
-      if (!state.pendingTurnId || !state.pendingBeforeCommit) {
+      if (
+        state.customRun ||
+        !state.pendingTurnId ||
+        !state.pendingBeforeCommit ||
+        !state.pendingUserEntryId
+      ) {
         return;
       }
 
@@ -3449,8 +3452,9 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         return;
       }
 
-      const assistantEntry = ctx.sessionManager.getLeafId()
-        ? ctx.sessionManager.getEntry(ctx.sessionManager.getLeafId() as string)
+      const assistantEntryId = event.messageEntryId ?? ctx.sessionManager.getLeafId();
+      const assistantEntry = assistantEntryId
+        ? ctx.sessionManager.getEntry(assistantEntryId)
         : undefined;
       if (!isAssistantMessageEntry(assistantEntry)) {
         await logLine(
@@ -3462,10 +3466,10 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       }
 
       const userEntry = findLatestUserMessageOnBranch(ctx);
-      if (!userEntry) {
+      if (!userEntry || userEntry.id !== state.pendingUserEntryId) {
         await logLine(
           ctx,
-          `skip after snapshot: no user entry found turn=${state.pendingTurnId}`,
+          `skip after snapshot: user entry does not own turn=${state.pendingTurnId}`,
           state,
         );
         return;
@@ -3515,6 +3519,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
 
       state.pendingTurnId = undefined;
       state.pendingBeforeCommit = undefined;
+      state.pendingUserEntryId = undefined;
       state.pendingPromptText = undefined;
     } catch (error) {
       await logLine(ctx, `after snapshot failed error=${String(error)}`, state);
@@ -3524,6 +3529,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
 
   pi.on("agent_end", async (_event, ctx) => {
     const state = getState(ctx);
+    state.customRun = false;
     if (
       !state.pendingTurnId &&
       !state.pendingBeforeCommit &&
@@ -3539,6 +3545,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     );
     state.pendingTurnId = undefined;
     state.pendingBeforeCommit = undefined;
+    state.pendingUserEntryId = undefined;
     state.pendingPromptText = undefined;
   });
 
@@ -3573,39 +3580,18 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state,
       );
 
-      state.internalNavigation = "undo";
-      try {
-        const result = await ctx.navigateTree(after.userEntryId, {
-          summarize: false,
-        });
-        await logLine(
-          ctx,
-          `undo navigate result cancelled=${String(result.cancelled)}`,
-          state,
-        );
-        if (result.cancelled) {
-          ctx.ui.notify("Undo cancelled.", "error");
-          return;
-        }
-
-        if (precheck.currentLeafId) {
-          await pushRedoTarget(ctx, precheck.currentLeafId, state);
-        }
-
-        const userText = extractUserText(
-          ctx.sessionManager.getEntry(after.userEntryId),
-        );
-        if (userText) {
-          ctx.ui.setEditorText(userText);
-        }
-
-        ctx.ui.notify(
-          "Undo complete. Workspace restored to before that turn.",
-          "info",
-        );
-      } finally {
-        state.internalNavigation = undefined;
+      const snapshotData = getResolvedSnapshotData(
+        resolveSnapshotForTreeTarget(ctx, after.userEntryId, state),
+      );
+      if (!snapshotData || !(await doRewind(pi, ctx, state, after.userEntryId, snapshotData, "undo"))) {
+        return;
       }
+      if (precheck.currentLeafId) {
+        await pushRedoTarget(ctx, precheck.currentLeafId, state);
+      }
+      const userText = extractUserText(ctx.sessionManager.getEntry(after.userEntryId));
+      if (userText) ctx.ui.setEditorText(userText);
+      notifyIfLive(ctx, "Undo complete. Workspace restored to before that turn.", "info");
     },
   });
 
@@ -3640,27 +3626,14 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state,
       );
 
-      state.internalNavigation = "redo";
-      try {
-        const result = await ctx.navigateTree(redo.targetId, {
-          summarize: false,
-        });
-        await logLine(
-          ctx,
-          `redo navigate result cancelled=${String(result.cancelled)}`,
-          state,
-        );
-        if (result.cancelled) {
-          ctx.ui.notify("Redo cancelled.", "error");
-          return;
-        }
-
-        await popRedoTarget(ctx, state);
-
-        ctx.ui.notify("Redo complete. Workspace restored.", "info");
-      } finally {
-        state.internalNavigation = undefined;
+      const snapshotData = getResolvedSnapshotData(
+        resolveSnapshotForTreeTarget(ctx, redo.targetId, state),
+      );
+      if (!snapshotData || !(await doRewind(pi, ctx, state, redo.targetId, snapshotData, "redo"))) {
+        return;
       }
+      await popRedoTarget(ctx, state);
+      notifyIfLive(ctx, "Redo complete. Workspace restored.", "info");
     },
   });
 
@@ -3787,7 +3760,10 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     state: RuntimeState,
     targetId: string,
     snapshotData: WorkspaceSnapshot,
-  ): Promise<void> {
+    operation: "undo" | "redo" | "rewind" = "rewind",
+  ): Promise<boolean> {
+    const label = operation[0]!.toUpperCase() + operation.slice(1);
+    const originalMatcher = await getSnapshotIgnoreMatcher(ctx, state);
     const currentLeafId = ctx.sessionManager.getLeafId();
     const currentSnapshot = currentLeafId
       ? resolveSnapshotForTreeTarget(ctx, currentLeafId, state)
@@ -3803,11 +3779,11 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       );
       if (dirty) {
         ctx.ui.notify("Unsnapshotted changes. Run /checkpoint first.", "error");
-        return;
+        return false;
       }
     } catch {
       ctx.ui.notify("Workspace check failed.", "error");
-      return;
+      return false;
     }
 
     // Restore workspace files
@@ -3816,14 +3792,14 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       rollbackCommit = await restoreResolvedSnapshot(
         pi,
         ctx,
-        "rewind",
+        operation,
         targetId,
         snapshotData,
         state,
       );
-    } catch {
-      notifyIfLive(ctx, "Workspace restore failed.", "error");
-      return;
+    } catch (error) {
+      notifyIfLive(ctx, `Workspace restore failed: ${String(error)}`, "error");
+      return false;
     }
 
     // Navigate. Files are already restored, so a failure here would leave the
@@ -3834,8 +3810,8 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     try {
       const result = await ctx.navigateTree(targetId, { summarize: false });
       if (result.cancelled) {
-        await undoRestoredFiles(pi, ctx, state, rollbackCommit, "cancelled");
-        return;
+        await undoRestoredFiles(pi, ctx, state, rollbackCommit, "cancelled", originalMatcher);
+        return false;
       }
     } catch (error) {
       // navigateTree throws on both sides of its commit. The leaf move
@@ -3861,10 +3837,10 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         ).catch(() => undefined);
         notifyIfLive(
           ctx,
-          "Rewind navigated, but a post-navigation step failed. Workspace is on the rewind target.",
+          `${label} navigated, but a post-navigation step failed. Workspace is on the target.`,
           "warning",
         );
-        return;
+        return true;
       }
       await undoRestoredFiles(
         pi,
@@ -3872,14 +3848,16 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state,
         rollbackCommit,
         `failed error=${String(error)}`,
+        originalMatcher,
       );
-      return;
+      return false;
     }
 
     await logLine(ctx, `rewind navigate ok target=${targetId}`, state).catch(
       () => undefined,
     );
-    notifyIfLive(ctx, "Rewind complete. Workspace restored.", "info");
+    if (operation === "rewind") notifyIfLive(ctx, "Rewind complete. Workspace restored.", "info");
+    return true;
   }
 
   /**
@@ -3894,18 +3872,21 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     state: RuntimeState,
     rollbackCommit: string,
     reason: string,
+    originalMatcher: Ignore,
   ): Promise<void> {
     await logLine(ctx, `rewind navigate ${reason}`, state).catch(
       () => undefined,
     );
     try {
-      await restoreSnapshotCommit(pi, ctx, rollbackCommit, state);
+      await runSerializedSnapshotWrite(state, () =>
+        restoreSnapshotCommit(pi, ctx, rollbackCommit, state, undefined, originalMatcher),
+      );
       await logLine(
         ctx,
         `rewind rolled back files to ${rollbackCommit}`,
         state,
       ).catch(() => undefined);
-      notifyIfLive(ctx, "Rewind cancelled. Workspace unchanged.", "info");
+      notifyIfLive(ctx, "Navigation cancelled. Workspace unchanged.", "info");
     } catch (error) {
       await logLine(
         ctx,
@@ -3914,7 +3895,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       ).catch(() => undefined);
       notifyIfLive(
         ctx,
-        `Rewind incomplete: files are on the rewind target but the session did not move. Your previous files are in shadow commit ${rollbackCommit}.`,
+        `Navigation incomplete: files are on the target but the session did not move. Your previous files are in shadow commit ${rollbackCommit}. ${String(error)}`,
         "error",
       );
     }

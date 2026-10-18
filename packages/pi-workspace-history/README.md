@@ -50,7 +50,7 @@ The `/rewind` picker:
 
 ## Configuration
 
-Configure the plugin through Pi settings. Project settings override global settings.
+Configure the plugin through Pi settings. Trusted project settings override global settings; untrusted projects use only global settings.
 
 - Global: `~/.pi/agent/settings.json`
 - Project: `.pi/settings.json`
@@ -77,16 +77,16 @@ Example:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `workspaceHistory.storageDir` | `~/.pi/agent/state/workspace-history` | External storage root for shadow history |
+| `workspaceHistory.storageDir` | `~/.pi/agent/state/workspace-history` | External storage root; it and the workspace must not contain each other, including through symlinks |
 | `workspaceHistory.maxSessionsPerWorkspace` | `3` | Keep only the most recently used sessions per workspace |
 | `workspaceHistory.maxWorkspaces` | `10` | Keep only the most recently used workspaces globally |
-| `workspaceHistory.enabled` | `"auto"` | `"auto"` disables the plugin outside project-like directories; `true` forces it on; `false` disables it completely |
+| `workspaceHistory.enabled` | `"auto"` | `"auto"` disables the plugin outside project-like directories; `true` bypasses directory checks but not storage-overlap validation; `false` disables it completely |
 | `workspaceHistory.allowHomeDirectory` | `false` | Allow the plugin to run in the user home directory |
-| `workspaceHistory.requireProjectMarker` | `true` | Require a project marker such as `.git` or `package.json` |
+| `workspaceHistory.requireProjectMarker` | `true` | Require a marker in the current directory, such as `.git`, `package.json`, `pyproject.toml`, `Cargo.toml`, or `go.mod` |
 | `workspaceHistory.maxScanFiles` | `20000` | Maximum number of files scanned when checking ignored/protected paths |
 | `workspaceHistory.maxScanDirs` | `3000` | Maximum number of directories scanned when checking ignored/protected paths |
 | `workspaceHistory.maxScanMs` | `5000` | Maximum time spent scanning ignored/protected paths, in milliseconds |
-| `workspaceHistory.gitTimeoutMs` | `60000` | Timeout for internal Git operations, in milliseconds |
+| `workspaceHistory.gitTimeoutMs` | `60000` | Pi process timeout for internal Git operations, in milliseconds |
 | `workspaceHistory.excludePatterns` | `[]` | Extra paths to exclude from snapshots, in `.gitignore` syntax. Appended to the built-in defaults; see below |
 
 ## Excluded Paths
@@ -105,7 +105,9 @@ If the project has a `.gitignore`, its rules are merged on top of the defaults. 
 }
 ```
 
-Paths matched here are left untouched on disk during `/undo`, `/redo`, and `/rewind` — the plugin does not restore them, so use it only for files you are willing to keep as-is across a time-travel.
+Paths matched by the current rules are left unchanged during `/undo`, `/redo`, and `/rewind`, including when they are currently absent but present in an older snapshot. A restore stops before changing files if a required backup fails. If excluded-path recovery fails, the error reports the retained `excluded-backup-*` directory for manual recovery.
+
+Git index locks are never automatically removed based on age. After a crashed Git operation, check that no process owns the lock before removing it manually.
 
 ## Debug Logging
 
@@ -178,6 +180,10 @@ npm pack --workspace @dianel/pi-workspace-history --dry-run
 
 ## Recent Changes
 
+- 1.0.4: tested against Pi 1.3.0; custom-message runs no longer attach snapshots to a previous user turn.
+- Queued steering snapshots follow the delivered user message, not the preceding custom or user response; tool-result leaves use Pi's persisted assistant anchor.
+- Restored actual file undo/redo with cancellation rollback and dirty-workspace protection.
+- Hardened project trust, storage validation, Git timeouts/locks, and excluded-path recovery.
 - History is stored outside the workspace by default.
 - Added `workspaceHistory.storageDir`.
 - Added retention limits for sessions and workspaces.
