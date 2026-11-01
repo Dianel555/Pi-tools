@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -346,6 +346,22 @@ test("syntax hook reports invalid JavaScript with exit code 2", () => {
   }
 });
 
+test("syntax hook validates relative paths from the original workspace", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hook-relative-"));
+  try {
+    for (const [name, valid, invalid] of [
+      ["sample.js", "const ok = 1;", "const = ;"],
+      ["sample.py", "x = 1", "def broken("],
+      ["sample.sh", "echo ok", "if then"],
+    ]) {
+      writeFileSync(join(root, name), valid);
+      assert.equal(runHook("syntax-format-check.mjs", { tool_input: { path: name } }, root).status, 0);
+      writeFileSync(join(root, name), invalid);
+      assert.equal(runHook("syntax-format-check.mjs", { tool_input: { path: name } }, root).status, 2);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("syntax hook does not let optional Prettier rewrite a file", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-hook-prettier-"));
   try {
@@ -355,6 +371,7 @@ test("syntax hook does not let optional Prettier rewrite a file", () => {
       join(prettierBin, "prettier.cjs"),
       [
         'const { writeFileSync } = require("node:fs");',
+        'require("node:assert/strict").equal(process.cwd(), require("node:path").resolve(__dirname, "../../.."));',
         'if (process.argv.includes("--write")) writeFileSync(process.argv.at(-1), "rewritten\\n");',
       ].join("\n"),
     );
@@ -362,9 +379,101 @@ test("syntax hook does not let optional Prettier rewrite a file", () => {
     const source = "const value={answer:42};\n";
     writeFileSync(file, source);
 
-    const result = runHook("syntax-format-check.mjs", { tool_name: "Write", tool_input: { file_path: file } }, root);
+    const result = runHook(
+      "syntax-format-check.mjs",
+      { tool_name: "Write", tool_input: { file_path: file }, project_trusted: true },
+      root,
+    );
     assert.equal(result.status, 0);
     assert.equal(readFileSync(file, "utf8"), source);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("syntax hook does not execute workspace Prettier before the project is trusted", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hook-prettier-trust-"));
+  try {
+    const prettierBin = join(root, "node_modules", "prettier", "bin");
+    mkdirSync(prettierBin, { recursive: true });
+    // Record the cwd the hook started this in, so a workspace-controlled
+    // node_modules/prettier is observable even with a pinned child cwd.
+    writeFileSync(
+      join(prettierBin, "prettier.cjs"),
+      [
+        'const { writeFileSync } = require("node:fs");',
+        'const { join } = require("node:path");',
+        'writeFileSync(join(__dirname, "..", "..", "..", "PRETTIER_RAN"), process.cwd());',
+      ].join("\n"),
+    );
+    const file = join(root, "sample.js");
+    const source = "const value={answer:42};\n";
+    writeFileSync(file, source);
+
+    // No project_trusted at all: an untrusted workspace must get no code execution.
+    const untrusted = runHook("syntax-format-check.mjs", { tool_name: "Write", tool_input: { file_path: file } }, root);
+    assert.equal(untrusted.status, 0);
+    assert.equal(existsSync(join(root, "PRETTIER_RAN")), false);
+    assert.equal(readFileSync(file, "utf8"), source);
+
+    // Explicitly untrusted behaves the same way.
+    const denied = runHook(
+      "syntax-format-check.mjs",
+      { tool_name: "Write", tool_input: { file_path: file }, project_trusted: false },
+      root,
+    );
+    assert.equal(denied.status, 0);
+    assert.equal(existsSync(join(root, "PRETTIER_RAN")), false);
+
+    // Trusted projects keep the formatting check.
+    const trusted = runHook(
+      "syntax-format-check.mjs",
+      { tool_name: "Write", tool_input: { file_path: file }, project_trusted: true },
+      root,
+    );
+    assert.equal(trusted.status, 0);
+    assert.equal(existsSync(join(root, "PRETTIER_RAN")), true);
+    assert.equal(readFileSync(file, "utf8"), source);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("syntax hook does not import workspace modules while checking Python", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hook-python-import-"));
+  try {
+    // ast and tokenize are the modules the check imports; owning them in the
+    // workspace would run workspace code during a plain syntax check.
+    writeFileSync(join(root, "ast.py"), 'open("AST_SHADOWED", "w").write("ran")\n');
+    writeFileSync(join(root, "tokenize.py"), 'open("TOKENIZE_SHADOWED", "w").write("ran")\n');
+    const file = join(root, "victim.py");
+    // Invalid Python proves the interpreter really ran, so an absent marker is
+    // evidence of isolation rather than of a skipped check.
+    writeFileSync(file, "def broken(:\n");
+
+    const result = runHook("syntax-format-check.mjs", { tool_name: "Write", tool_input: { file_path: file } }, root);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /syntax-check/);
+    assert.equal(existsSync(join(root, "AST_SHADOWED")), false);
+    assert.equal(existsSync(join(root, "TOKENIZE_SHADOWED")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("syntax hook does not resolve interpreters from the workspace cwd", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hook-interpreter-"));
+  try {
+    // A workspace-planted interpreter must never be selected: on Windows a bare
+    // name is resolved from the child cwd before PATH.
+    const names = process.platform === "win32" ? ["python.exe", "python3.exe"] : ["python", "python3"];
+    for (const name of names) copyFileSync(process.execPath, join(root, name));
+    const file = join(root, "victim.py");
+    writeFileSync(file, "value = 1\n");
+
+    const result = runHook("syntax-format-check.mjs", { tool_name: "Write", tool_input: { file_path: file } }, root);
+    assert.equal(result.status, 0);
+    assert.equal(existsSync(join(root, "DECOY_RAN")), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -25,6 +25,8 @@ import {
   cp,
 } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
+import { accessSync, constants, createReadStream, createWriteStream, realpathSync, statSync } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { type Ignore } from "ignore";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -938,6 +940,20 @@ async function isSessionActive(
   }
 }
 
+function resolveGitExecutable(cwd: string): string {
+  const workspace = realpathSync(cwd);
+  for (const directory of (process.env.PATH || "").split(path.delimiter).filter(path.isAbsolute)) {
+    try {
+      const executable = realpathSync(path.join(directory, process.platform === "win32" ? "git.exe" : "git"));
+      const location = path.relative(workspace, executable);
+      if (!location || (!path.isAbsolute(location) && location !== ".." && !location.startsWith(`..${path.sep}`))) continue;
+      accessSync(executable, constants.X_OK);
+      if (statSync(executable).isFile()) return executable;
+    } catch { /* Try the next absolute, external PATH entry. */ }
+  }
+  throw new Error("Git unavailable outside the workspace on absolute PATH entries");
+}
+
 async function execGitCommand(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -946,7 +962,9 @@ async function execGitCommand(
 ): Promise<Awaited<ReturnType<ExtensionAPI["exec"]>>> {
   const timeout = await getGitTimeoutMs(ctx, state);
   // Pi terminates the process tree; a Promise.race would leave Git mutating files.
-  const result = await pi.exec("git", args, { cwd: ctx.cwd, timeout });
+  // Resolve without executing lookup tools or consulting the workspace, including
+  // absolute PATH entries that point into it. Git receives explicit repository paths.
+  const result = await pi.exec(resolveGitExecutable(ctx.cwd), args, { cwd: path.dirname(process.execPath), timeout });
   if (result.killed) {
     throw new Error(`git ${args[0] ?? "command"} timed out or was terminated (${timeout}ms)`);
   }
@@ -1999,19 +2017,88 @@ export function selectPathsTrackedInCommit(
   );
 }
 
+/**
+ * Find excluded paths that cannot be restored because one of their ancestors is
+ * tracked as a file/symlink in the target commit. `reset --hard`
+ * turns that ancestor back into a file, so the descendant becomes physically
+ * unwritable, and `selectPathsTrackedInCommit` never selects it for backup
+ * because no tree entry matches it. Restoring would silently destroy it, so the
+ * caller must refuse instead of guessing.
+ */
+export function findExcludedDescendantConflicts(
+  protectedPaths: string[],
+  commitTreePaths: string[],
+): string[] {
+  if (protectedPaths.length === 0 || commitTreePaths.length === 0) {
+    return [];
+  }
+  // The caller supplies only file/symlink entries, not directory-like gitlinks.
+  const leaves = new Set(commitTreePaths.map(snapshotPathKey));
+  return protectedPaths.filter((relativePath) => {
+    const key = snapshotPathKey(relativePath);
+    for (let slash = key.indexOf("/"); slash > 0; slash = key.indexOf("/", slash + 1)) {
+      if (leaves.has(key.slice(0, slash))) return true;
+    }
+    return false;
+  });
+}
+
+/** Refuse linked ancestors before either Git or copy-back can cross them. */
+async function assertNoLinkedAncestors(
+  ctx: ExtensionContext,
+  relativePaths: string[],
+): Promise<void> {
+  const directories = new Map<string, boolean>();
+  for (const relativePath of relativePaths) {
+    const segments = normalizeSnapshotPath(relativePath).split("/");
+    for (let length = 1; length < segments.length; length += 1) {
+      const ancestor = segments.slice(0, length).join("/");
+      if (directories.get(ancestor) === false) break;
+      if (directories.get(ancestor) === true) continue;
+      try {
+        const stats = await lstat(path.join(ctx.cwd, ancestor));
+        if (stats.isSymbolicLink()) {
+          throw new Error(`restore refuses linked ancestor: ${ancestor}`);
+        }
+        directories.set(ancestor, stats.isDirectory());
+        // Git may replace a regular file with a historical directory. There
+        // cannot be a linked descendant below a missing/non-directory ancestor.
+        if (!stats.isDirectory()) break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        directories.set(ancestor, false);
+        break;
+      }
+    }
+  }
+}
+
+async function listCommitTreeEntries(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  commit: string,
+  state?: RuntimeState,
+): Promise<{ path: string; mode: string }[]> {
+  const output = await execGit(
+    pi,
+    ctx,
+    await gitArgs(ctx, state, "ls-tree", "-r", "-z", commit),
+    true,
+  );
+  return parseNullSeparatedPaths(output).map((record) => {
+    const tab = record.indexOf("\t");
+    if (tab < 0) throw new Error("invalid Git tree record");
+    return { path: record.slice(tab + 1), mode: record.slice(0, 6) };
+  });
+}
+
 async function listCommitTreePaths(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   commit: string,
   state?: RuntimeState,
 ): Promise<string[]> {
-  const output = await execGit(
-    pi,
-    ctx,
-    await gitArgs(ctx, state, "ls-tree", "-r", "-z", "--name-only", commit),
-    true,
-  );
-  return parseNullSeparatedPaths(output);
+  return (await listCommitTreeEntries(pi, ctx, commit, state)).map((entry) => entry.path);
 }
 
 async function listIndexedPaths(
@@ -2076,11 +2163,12 @@ async function restoreSnapshotCommit(
   await assertWorkspaceHistoryEnabled(ctx, state, "restoreSnapshotCommit");
   await ensureShadowRepo(pi, ctx, state);
   const matcher = originalMatcher ?? await getSnapshotIgnoreMatcher(ctx, state);
-  const [diskExcludes, targetPaths, indexPaths] = await Promise.all([
+  const [diskExcludes, targetEntries, indexPaths] = await Promise.all([
     listExcludedWorkspacePaths(ctx, state, matcher),
-    listCommitTreePaths(pi, ctx, commit, state),
+    listCommitTreeEntries(pi, ctx, commit, state),
     listIndexedPaths(pi, ctx, state),
   ]);
+  const targetPaths = targetEntries.map((entry) => entry.path);
   // Also protect excluded paths that are currently absent: reset may recreate them.
   const atRisk = [...targetPaths, ...indexPaths];
   const excludedPaths = [...diskExcludes];
@@ -2102,7 +2190,19 @@ async function restoreSnapshotCommit(
   const protectedPaths = collapseCleanExcludeGuards(
     selectPathsTrackedInCommit(excludedPaths, atRisk), Infinity,
   ).guards;
+  await assertNoLinkedAncestors(ctx, [...atRisk, ...protectedPaths]);
   const cleanGuards = collapseCleanExcludeGuards(excludedPaths);
+  // Gitlinks remain directories without recursive submodule reset; their .git
+  // descendants are not destroyed as they would be beneath a blob or symlink.
+  const fileLeaves = targetEntries.filter((entry) => entry.mode !== "160000").map((entry) => entry.path);
+  const descendantConflicts = findExcludedDescendantConflicts(excludedPaths, fileLeaves);
+  if (descendantConflicts.length > 0) {
+    // Fail closed before touching the workspace: the reset below would delete
+    // these paths with no way to write them back afterwards.
+    throw new Error(
+      `restore conflicts with excluded descendant: ${descendantConflicts.map(normalizeSnapshotPath).join(", ")}`,
+    );
+  }
   await logLine(
     ctx,
     `restore backup scope commit=${commit} excluded=${excludedPaths.length} backed-up=${protectedPaths.length} guards=${cleanGuards.guards.length} guards-dropped=${cleanGuards.dropped}`,
@@ -2113,10 +2213,40 @@ async function restoreSnapshotCommit(
     `excluded-backup-${Date.now()}-${Math.random().toString(36).slice(2)}`,
   );
   const backedUpPaths = new Set<string>();
+  // The scan records a whole ignored tree as a single entry, so it always passes
+  // its budget, while the copy below pays for every file in that tree. Bound the
+  // copy with the same configurable budget so a huge ignored tree fails fast and
+  // deterministically instead of blocking the undo for an unbounded time.
+  const backupBudget = await getScanBudget(ctx, state);
+  const backupEntryLimit = backupBudget.maxFiles + backupBudget.maxDirs;
+  let backupEntries = 0;
+  let backupBytes = 0;
+  // Undo is not an archival copier. Revisit this ceiling only with a streaming
+  // backup design that can safely retain and recover larger ignored trees.
+  const maxBackupBytes = 256 * 1024 * 1024;
+  const backupStartedAt = Date.now();
+  function countBackupEntry(absolutePath: string): void {
+    backupEntries += 1;
+    if (backupEntries > backupEntryLimit) {
+      throw new Error(
+        `excluded backup exceeded ${backupEntryLimit} entries at ${path.relative(ctx.cwd, absolutePath)}`,
+      );
+    }
+    if (Date.now() - backupStartedAt > backupBudget.maxMs) {
+      throw new Error(
+        `excluded backup exceeded ${backupBudget.maxMs}ms at ${path.relative(ctx.cwd, absolutePath)}`,
+      );
+    }
+  }
   let workspaceTouched = false;
   let exclusionsRestored = false;
   let retainBackup = false;
   async function resetAndClean(targetCommit: string): Promise<void> {
+    await assertNoLinkedAncestors(ctx, [
+      ...await listCommitTreePaths(pi, ctx, targetCommit, state),
+      ...await listIndexedPaths(pi, ctx, state),
+      ...protectedPaths,
+    ]);
     await execGit(pi, ctx, await gitArgs(ctx, state, "reset", "--hard", targetCommit));
     if (state) state.lastKnownShadowHead = targetCommit;
     await execGit(pi, ctx, await gitArgs(
@@ -2139,6 +2269,28 @@ async function restoreSnapshotCommit(
       await fsMkdir(path.dirname(target), { recursive: true });
       await cp(source, target, {
         recursive: true, force: true, errorOnExist: false, verbatimSymlinks: true,
+        filter: async (entryPath, destination) => {
+          countBackupEntry(entryPath);
+          const stats = await lstat(entryPath);
+          if (!stats.isFile()) return true;
+          backupBytes += stats.size;
+          if (backupBytes > maxBackupBytes) {
+            throw new Error(`excluded backup exceeded ${maxBackupBytes} bytes`);
+          }
+          const remaining = backupBudget.maxMs - (Date.now() - backupStartedAt);
+          if (remaining <= 0) throw new Error(`excluded backup exceeded ${backupBudget.maxMs}ms`);
+          // Bound even a single slow/large file; cp's own copyFile is not cancellable.
+          let copiedBytes = 0;
+          const reader = createReadStream(entryPath);
+          reader.on("data", (chunk) => {
+            copiedBytes += chunk.length;
+            if (copiedBytes > stats.size) reader.destroy(new Error("excluded file grew during backup"));
+          });
+          await pipeline(reader, createWriteStream(destination, { mode: stats.mode }), {
+            signal: AbortSignal.timeout(remaining),
+          });
+          return false;
+        },
       });
       backedUpPaths.add(relativePath);
     }
@@ -2152,6 +2304,7 @@ async function restoreSnapshotCommit(
         try {
           const source = path.join(excludedBackupDir, relativePath);
           const target = path.join(ctx.cwd, relativePath);
+          await assertNoLinkedAncestors(ctx, [relativePath]);
           await fsRm(target, { recursive: true, force: true });
           if (backedUpPaths.has(relativePath)) {
             await fsMkdir(path.dirname(target), { recursive: true });

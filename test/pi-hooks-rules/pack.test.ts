@@ -15,7 +15,11 @@ test("npm tarball contains every runtime file and no personal rules", () => {
     { cwd: repoRoot, encoding: "utf8", windowsHide: true },
   );
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  const report = JSON.parse(result.stdout)[0];
+  const parsed = JSON.parse(result.stdout);
+  // npm <=11 returns an array; npm 12 keys workspace reports by package name.
+  const reports = Array.isArray(parsed) ? parsed : Object.values(parsed);
+  const report = reports.find((entry: { name: string }) => entry.name === "@dianel/pi-hooks-rules");
+  assert.ok(report, "npm pack must report the requested workspace");
   const files = new Set<string>(report.files.map((file: { path: string }) => file.path));
   for (const path of [
     "index.ts",

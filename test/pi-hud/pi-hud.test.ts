@@ -20,7 +20,9 @@ function runPython(code: string, env: NodeJS.ProcessEnv) {
   const result = spawnSync(process.env.PYTHON || "python", ["-c", code], {
     env,
     encoding: "utf8",
+    timeout: 30_000,
   });
+  assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 }
 
@@ -1771,4 +1773,171 @@ test("orb material, motion, and Tk lifecycle regression suite", () => {
 import runpy
 runpy.run_path(${JSON.stringify(join(here, "orb_ui_test.py"))}, run_name="__main__")
 `, process.env);
+});
+
+test("session tail read no longer scans the whole session file", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hud-tail-"));
+  const session = join(root, "session.jsonl");
+  const lines: string[] = [];
+  for (let index = 0; index < 60000; index += 1) {
+    lines.push(JSON.stringify({ type: "message", message: { role: "user", content: `turn ${index}` } }));
+  }
+  writeFileSync(session, `${lines.join("\n")}\n`);
+
+  const script = `
+import builtins, os, sys
+sys.path.insert(0, ${JSON.stringify(packageDir)})
+import data
+real_open = builtins.open
+read = {"bytes": 0, "calls": 0}
+target = os.path.realpath(${JSON.stringify(session)})
+class CountingFile:
+    def __init__(self, handle):
+        self.handle = handle
+    def _count(self, chunk):
+        read["calls"] += 1
+        read["bytes"] += len(chunk)
+        return chunk
+    def read(self, *args):
+        return self._count(self.handle.read(*args))
+    def readline(self, *args):
+        return self._count(self.handle.readline(*args))
+    def readlines(self, *args):
+        return self._count("".join(self.handle.readlines(*args)))
+    def seek(self, *args):
+        return self.handle.seek(*args)
+    def __iter__(self):
+        return self
+    def __next__(self):
+        line = self.readline()
+        if line == "" or line == b"":
+            raise StopIteration
+        return line
+    def close(self):
+        self.handle.close()
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        self.handle.close()
+def counting_open(file, mode="r", *args, **kwargs):
+    handle = real_open(file, mode, *args, **kwargs)
+    try:
+        if os.path.realpath(file) != target:
+            return handle
+    except OSError:
+        return handle
+    return CountingFile(handle)
+builtins.open = counting_open
+try:
+    tail = data.tail_jsonl(${JSON.stringify(session)}, 100)
+finally:
+    builtins.open = real_open
+size = os.path.getsize(${JSON.stringify(session)})
+with open(${JSON.stringify(session)}, encoding="utf-8") as f:
+    expected = f.readlines()[-100:]
+assert tail == expected, (len(tail), len(expected), tail[-1], expected[-1])
+assert read["bytes"] < size // 4, (read["bytes"], size)
+assert read["calls"] < 10, read["calls"]
+`;
+  runPython(script, process.env);
+});
+
+test("one refresh reads the session file once for cost and subagent attribution", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hud-refresh-reads-"));
+  const session = join(root, "session.jsonl");
+  const events = [
+    { type: "message", message: { role: "user", content: "hi" } },
+    { type: "message", message: { role: "assistant", usage: { cost: { total: 1.25 } } } },
+    { type: "usage", kind: "cache_warm", usage: { cost: { total: 0.5 } } },
+    { type: "compaction", usage: { cost: { total: 0.25 } } },
+    { type: "branch_summary", usage: { cost: { total: 0.125 } } },
+    { type: "message", message: { role: "toolResult", toolName: "Agent", usage: { cost: { total: 0.5 } }, details: { id: "agent-1" } } },
+    { type: "custom", customType: "pi-hud:subagent-cost", data: { run_id: "agent-1", cost: 0.5 } },
+    "not a dict",
+    "{ broken json",
+  ];
+  writeFileSync(session, `${events.map((event) => (typeof event === "string" ? event : JSON.stringify(event))).join("\n")}\n`);
+
+  const script = `
+import builtins, os, sys
+sys.path.insert(0, ${JSON.stringify(packageDir)})
+import data
+real_open = builtins.open
+target = os.path.realpath(${JSON.stringify(session)})
+opens = []
+def counting_open(file, mode="r", *args, **kwargs):
+    handle = real_open(file, mode, *args, **kwargs)
+    if os.path.realpath(file) == target:
+        opens.append(mode)
+    return handle
+builtins.open = counting_open
+try:
+    cache = data.SessionCache(${JSON.stringify(root)}, ${JSON.stringify(join(root, "models.json"))})
+    cache._refresh()
+finally:
+    builtins.open = real_open
+assert opens, "the refresh never read the session file"
+assert len(opens) <= 2, opens
+assert round(cache.cost, 6) == 2.625, cache.cost
+`;
+  runPython(script, process.env);
+});
+
+test("cost and subagent attribution stay identical to a two-pass read", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-hud-single-pass-"));
+  const session = join(root, "session.jsonl");
+  const events = [
+    { type: "message", message: { role: "assistant", usage: { cost: { total: 1.25 } } } },
+    { type: "message", message: { role: "assistant", usage: { costUsd: 0.5 } } },
+    { type: "message", message: { role: "toolResult", toolName: "Agent", usage: { cost: { total: 0.5 } }, details: { id: "agent-1" } } },
+    { type: "message", message: { role: "toolResult", toolName: "subagent", details: { runId: "async-1" } } },
+    { type: "message", message: { role: "toolResult", toolName: "subagent", usage: { cost: { total: 0.75 } }, details: { runId: "async-1" } } },
+    { type: "message", message: { role: "toolResult", toolName: "SubagentWorkflow", usage: { costUsd: 0.4 } } },
+    { type: "message", message: { role: "toolResult", toolName: "unknown-subagent-tool", usage: { cost: { total: 9 } } } },
+    { type: "usage", kind: "cache_warm", usage: { cost: { total: 0.4 } } },
+    { type: "compaction", usage: { cost: { total: 0.2 } } },
+    { type: "branch_summary", usage: { cost: { total: 0.3 } } },
+    { type: "message", message: { role: "user", content: "no usage here" } },
+    { type: "custom", customType: "pi-hud:subagent-cost", data: { run_id: "agent-1", cost: 0.5 } },
+    { type: "custom", customType: "pi-hud:agent-state", data: { active: true } },
+    [1, 2, 3],
+    "{ broken json",
+  ];
+  writeFileSync(session, `${events.map((event) => (typeof event === "string" ? event : JSON.stringify(event))).join("\n")}\n`);
+
+  const script = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(packageDir)})
+import data
+
+def two_pass(path):
+    cost = 0.0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") in ("compaction", "branch_summary", "usage"):
+                    cost += data._usage_cost(entry.get("usage"))
+                    continue
+                message = entry.get("message", {})
+                usage = message.get("usage") or {}
+                role = message.get("role")
+                if usage and (role == "assistant" or role == "toolResult"):
+                    cost += data._usage_cost(usage)
+            except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+                continue
+    subagents, sources, reported = data._subagent_costs(data.iter_jsonl(path))
+    return cost, subagents, sources, reported
+
+merged = data._cost_and_subagent_costs(${JSON.stringify(session)})
+expected = two_pass(${JSON.stringify(session)})
+assert merged[0] == expected[0], (merged[0], expected[0])
+assert merged[1] == expected[1], (merged[1], expected[1])
+assert merged[2] == expected[2], (merged[2], expected[2])
+assert merged[3] == expected[3], (merged[3], expected[3])
+assert merged[0] > 0 and merged[1] > 0, merged
+`;
+  runPython(script, process.env);
 });

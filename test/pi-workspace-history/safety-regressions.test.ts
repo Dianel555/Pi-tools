@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,9 +16,25 @@ const moduleDir = await mkdtemp(path.join(tmpdir(), "pi-history-test-module-"));
 let source = (await readFile(sourcePath, "utf8")).replaceAll("\r\n", "\n");
 source = source.replace('"@earendil-works/pi-coding-agent"', JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent")))
   .replace("createRequire(import.meta.url)", `createRequire(${JSON.stringify(pathToFileURL(sourcePath).href)})`)
-  .replace("  cp,\n", "  cp as originalCp,\n");
+  .replace("  cp,\n", "  cp as originalCp,\n")
+  .replace("  lstat,\n", "  lstat as originalLstat,\n")
+  .replace("createReadStream, createWriteStream", "createReadStream as originalCreateReadStream, createWriteStream");
 assert.ok(source.includes("cp as originalCp"));
 source += `
+import { PassThrough } from "node:stream";
+let enotdirPath = "";
+const lstat: typeof originalLstat = (...args) => {
+  if (enotdirPath && String(args[0]) === enotdirPath) {
+    return Promise.reject(Object.assign(new Error("simulated POSIX ENOTDIR"), { code: "ENOTDIR" }));
+  }
+  return originalLstat(...args);
+};
+export function simulateNotDirectoryAt(value: string) { enotdirPath = value; }
+let stallRead = false;
+const createReadStream: typeof originalCreateReadStream = (...args) => stallRead
+  ? new PassThrough() as unknown as ReturnType<typeof originalCreateReadStream>
+  : originalCreateReadStream(...args);
+export function stallBackupRead(value: boolean) { stallRead = value; }
 let copyCount = 0, failCopy = 0, persistentCopyFailure = false;
 const cp: typeof originalCp = (...args) => {
   copyCount++;
@@ -36,6 +52,8 @@ type Settings = { enabled: boolean | string; storageDir: string; excludePatterns
 const operations = await import(pathToFileURL(modulePath).href) as {
   default: typeof workspaceHistoryExtension;
   failCopyAt(n: number, persistent?: boolean): void;
+  stallBackupRead(value: boolean): void;
+  simulateNotDirectoryAt(value: string): void;
   loadWorkspaceHistorySettings(ctx: ExtensionCommandContext): Promise<Settings>;
   evaluateWorkspaceHistoryAvailability(ctx: ExtensionCommandContext, state?: State): Promise<{ enabled: boolean; reason?: string }>;
   createSnapshotCommit(pi: ExtensionAPI, ctx: ExtensionCommandContext, label: string, state?: State): Promise<string>;
@@ -43,6 +61,7 @@ const operations = await import(pathToFileURL(modulePath).href) as {
   restoreSnapshotCommitSafely(pi: ExtensionAPI, ctx: ExtensionCommandContext, commit: string, state?: State): Promise<string>;
   execGit(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: string[]): Promise<string>;
   waitForShadowRepoIndexLock(ctx: ExtensionCommandContext, state?: State): Promise<boolean>;
+  findExcludedDescendantConflicts(protectedPaths: string[], commitTreePaths: string[]): string[];
 };
 after(async () => { await rm(moduleDir, { recursive: true, force: true, maxRetries: 10 }); });
 
@@ -58,7 +77,7 @@ async function fixture(config: Record<string, unknown> = {}, extension = workspa
   await writeFile(path.join(cwd, ".pi", "settings.json"), JSON.stringify({ workspaceHistory: settings }));
   const previousAgent = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agent;
-  const calls: { args: string[]; timeout?: number }[] = [];
+  const calls: { args: string[]; timeout?: number; cwd?: string }[] = [];
   const events = new Map<string, Handler>(), commands = new Map<string, Command>();
   const entries: Entry[] = [];
   const notices: string[] = [];
@@ -71,7 +90,7 @@ async function fixture(config: Record<string, unknown> = {}, extension = workspa
     setLabel() {},
     appendEntry(customType: string, data: unknown) { add({ id: `custom-${entries.length}`, type: "custom", customType, data }); },
     exec(command: string, args: string[], options: { cwd?: string; timeout?: number } = {}) {
-      calls.push({ args, timeout: options.timeout });
+      calls.push({ args, timeout: options.timeout, cwd: options.cwd });
       return new Promise((resolve, reject) => {
         const child = spawn(command, args, { cwd: options.cwd, windowsHide: true });
         let stdout = "", stderr = "", killed = false;
@@ -118,6 +137,8 @@ async function fixture(config: Record<string, unknown> = {}, extension = workspa
     navigationCount: () => navigationCount,
     async cleanup() {
       operations.failCopyAt(0);
+      operations.stallBackupRead(false);
+      operations.simulateNotDirectoryAt("");
       await events.get("session_shutdown")?.({}, ctx);
       if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgent;
       await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
@@ -467,6 +488,235 @@ test("Git execution uses native timeouts and rejects killed commands even with e
     assert.ok(f.calls.every(call => call.timeout === 4000));
     const killed = { exec: async () => ({ code: 0, killed: true, stdout: "partial", stderr: "" }) } as unknown as ExtensionAPI;
     await assert.rejects(operations.execGit(killed, f.ctx, ["--version"]), /timed out|terminated/);
+  } finally { await f.cleanup(); }
+});
+
+test("Git is never resolved from the workspace cwd", async () => {
+  const f = await fixture();
+  try {
+    // A workspace-planted executable must never be selected over the real Git:
+    // on Windows a bare name is resolved from the child cwd before PATH.
+    await cp(process.execPath, path.join(f.cwd, "git.exe"));
+    assert.match(await operations.execGit(f.pi, f.ctx, ["--version"]), /^git version /);
+    await f.commands.get("checkpoint")!.handler("cwd resolution", f.ctx);
+    assert.ok(f.calls.length > 0);
+    assert.ok(f.calls.every(call => typeof call.cwd === "string" && !call.cwd.startsWith(f.root)),
+      `no Git call may run with the workspace as cwd: ${JSON.stringify(f.calls.map(call => call.cwd))}`);
+  } finally { await f.cleanup(); }
+});
+
+test("Git ignores workspace and relative PATH entries and fails closed without a trusted executable", async () => {
+  const f = await fixture();
+  const oldPath = process.env.PATH;
+  try {
+    await cp(process.execPath, path.join(f.cwd, process.platform === "win32" ? "git.exe" : "git"));
+    process.env.PATH = [".", f.cwd, oldPath].join(path.delimiter);
+    assert.match(await operations.execGit(f.pi, f.ctx, ["--version"]), /^git version /);
+    process.env.PATH = [".", f.cwd].join(path.delimiter);
+    await assert.rejects(operations.execGit(f.pi, f.ctx, ["--version"]), /Git unavailable/);
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    await f.cleanup();
+  }
+});
+
+test("findExcludedDescendantConflicts flags only tracked leaf ancestors", () => {
+  const tree = ["a", "dir/file.txt", "cache"];
+  assert.deepEqual(
+    operations.findExcludedDescendantConflicts(["a/x.txt", "cache/y.dat", "dir/z.txt", "plain.txt", "a\\x.txt"], tree),
+    ["a/x.txt", "cache/y.dat", "a\\x.txt"],
+  );
+  assert.deepEqual(operations.findExcludedDescendantConflicts(["a/x.txt"], []), []);
+  assert.deepEqual(operations.findExcludedDescendantConflicts([], tree), []);
+});
+
+test("restore refuses when an excluded descendant sits under a tracked leaf ancestor", async () => {
+  const f = await fixture();
+  try {
+    await writeFile(path.join(f.cwd, "cache"), "historic tracked file");
+    const state: State = {};
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "cache as file", state);
+    // The workspace now uses that name as a directory holding ignored data.
+    await rm(path.join(f.cwd, "cache"));
+    await mkdir(path.join(f.cwd, "cache"));
+    await writeFile(path.join(f.cwd, ".gitignore"), "cache/\n");
+    await writeFile(path.join(f.cwd, "cache", "private.dat"), "PRECIOUS");
+    const calls = f.calls.length;
+    await assert.rejects(
+      operations.restoreSnapshotCommit(f.pi, f.ctx, old, {}),
+      /restore conflicts with excluded descendant: cache\/private\.dat/,
+    );
+    assert.ok(
+      f.calls.slice(calls).every(call => !call.args.includes("reset") && !call.args.includes("clean")),
+      "must fail closed before reset or clean",
+    );
+    assert.equal(await readFile(path.join(f.cwd, "cache", "private.dat"), "utf8"), "PRECIOUS");
+    await assert.rejects(
+      operations.restoreSnapshotCommitSafely(f.pi, f.ctx, old, {}),
+      /restore conflicts with excluded descendant/,
+    );
+    assert.equal(await readFile(path.join(f.cwd, "cache", "private.dat"), "utf8"), "PRECIOUS");
+  } finally { await f.cleanup(); }
+});
+
+test("restore preserves nested Git directories and gitfiles without treating gitlinks as files", async () => {
+  for (const gitfile of [false, true]) {
+    const f = await fixture();
+    try {
+      const nested = path.join(f.cwd, "vendor", "lib");
+      await mkdir(nested, { recursive: true });
+      await operations.execGit(f.pi, f.ctx, ["init", "--quiet", ...(gitfile ? ["--separate-git-dir", path.join(f.root, "nested-git")] : []), nested]);
+      await writeFile(path.join(nested, "library.txt"), "nested content");
+      await operations.execGit(f.pi, f.ctx, ["-C", nested, "add", "library.txt"]);
+      await operations.execGit(f.pi, f.ctx, ["-C", nested, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "nested"]);
+      const head = await operations.execGit(f.pi, f.ctx, ["-C", nested, "rev-parse", "HEAD"]);
+      await writeFile(path.join(f.cwd, "top.txt"), "historic");
+      const old = await operations.createSnapshotCommit(f.pi, f.ctx, "with nested repository", {});
+      await writeFile(path.join(f.cwd, "top.txt"), "changed");
+      await operations.restoreSnapshotCommitSafely(f.pi, f.ctx, old, {});
+      assert.equal(await readFile(path.join(f.cwd, "top.txt"), "utf8"), "historic");
+      assert.equal(await readFile(path.join(nested, "library.txt"), "utf8"), "nested content");
+      await access(path.join(nested, ".git"));
+      assert.equal(await operations.execGit(f.pi, f.ctx, ["-C", nested, "rev-parse", "HEAD"]), head);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test("direct and safe restores permit regular-file ancestors to become directories", async () => {
+  const f = await fixture();
+  try {
+    await mkdir(path.join(f.cwd, "a", "b"), { recursive: true });
+    await writeFile(path.join(f.cwd, "a", "b", "c.txt"), "historic");
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "nested directory", {});
+    // Windows commonly returns ENOENT below a file; emulate POSIX ENOTDIR too.
+    operations.simulateNotDirectoryAt(path.join(f.cwd, "a", "b"));
+    for (const restore of [operations.restoreSnapshotCommit, operations.restoreSnapshotCommitSafely]) {
+      await rm(path.join(f.cwd, "a"), { recursive: true, force: true });
+      await writeFile(path.join(f.cwd, "a"), "current file");
+      await restore(f.pi, f.ctx, old, {});
+      assert.equal(await readFile(path.join(f.cwd, "a", "b", "c.txt"), "utf8"), "historic");
+    }
+  } finally { await f.cleanup(); }
+});
+
+test("restore never reads or rewrites excluded paths behind a symlinked ancestor", async () => {
+  const f = await fixture();
+  try {
+    await mkdir(path.join(f.cwd, "a", "b"), { recursive: true });
+    await writeFile(path.join(f.cwd, "a", "b", "c.txt"), "historic workspace copy");
+    const state: State = {};
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "a as directory", state);
+    // The ignored ancestor is now a link to data outside the workspace, so the
+    // excluded path it protects resolves outside the workspace too.
+    const outside = path.join(f.root, "outside");
+    await mkdir(path.join(outside, "b"), { recursive: true });
+    await writeFile(path.join(outside, "b", "c.txt"), "OUTSIDE SECRET");
+    await rm(path.join(f.cwd, "a"), { recursive: true });
+    await symlink(outside, path.join(f.cwd, "a"), process.platform === "win32" ? "junction" : "dir");
+    await writeFile(path.join(f.cwd, ".gitignore"), "a/b/\n");
+    const calls = f.calls.length;
+    await assert.rejects(
+      operations.restoreSnapshotCommit(f.pi, f.ctx, old, {}),
+      /restore refuses linked ancestor: a/,
+    );
+    assert.ok(f.calls.slice(calls).every(call => !call.args.includes("reset") && !call.args.includes("clean")));
+    assert.deepEqual((await readdir(f.session)).filter(name => name.startsWith("excluded-backup-")), []);
+    assert.equal(await readFile(path.join(outside, "b", "c.txt"), "utf8"), "OUTSIDE SECRET");
+  } finally { await f.cleanup(); }
+});
+
+test("restore refuses an excluded backup that exceeds the scan budget", async () => {
+  const f = await fixture({ maxScanFiles: 6, maxScanDirs: 6, maxScanMs: 600_000 });
+  try {
+    await mkdir(path.join(f.cwd, "out"), { recursive: true });
+    for (let index = 0; index < 3; index += 1) {
+      await writeFile(path.join(f.cwd, "out", `tracked-${index}.txt`), `historic ${index}`);
+    }
+    const state: State = {};
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "out as tracked", state);
+    // Ignoring a once-tracked tree keeps one scan entry, however large the copy
+    // of its *current* contents would be.
+    await writeFile(path.join(f.cwd, ".gitignore"), "out\n");
+    for (let index = 0; index < 20; index += 1) {
+      await writeFile(path.join(f.cwd, "out", `ignored-${index}.tmp`), `ignored ${index}`);
+    }
+    const calls = f.calls.length;
+    await assert.rejects(
+      operations.restoreSnapshotCommit(f.pi, f.ctx, old, {}),
+      /excluded backup exceeded \d+ entries at out[/\\]/,
+    );
+    assert.ok(
+      f.calls.slice(calls).every(call => !call.args.includes("reset") && !call.args.includes("clean")),
+      "must fail closed before reset or clean",
+    );
+    for (let index = 0; index < 3; index += 1) {
+      assert.equal(await readFile(path.join(f.cwd, "out", `tracked-${index}.txt`), "utf8"), `historic ${index}`);
+    }
+    for (let index = 0; index < 20; index += 1) {
+      assert.equal(await readFile(path.join(f.cwd, "out", `ignored-${index}.tmp`), "utf8"), `ignored ${index}`);
+    }
+    assert.deepEqual((await readdir(f.session)).filter(name => name.startsWith("excluded-backup-")), []);
+  } finally { await f.cleanup(); }
+});
+
+test("restore rejects a single oversized backup file before reset", async () => {
+  const f = await fixture();
+  try {
+    await writeFile(path.join(f.cwd, "private.dat"), "historic");
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "before large file", {});
+    await writeFile(path.join(f.cwd, ".gitignore"), "private.dat\n");
+    await truncate(path.join(f.cwd, "private.dat"), 257 * 1024 * 1024);
+    const calls = f.calls.length;
+    await assert.rejects(operations.restoreSnapshotCommit(f.pi, f.ctx, old, {}), /excluded backup exceeded .* bytes/);
+    assert.ok(f.calls.slice(calls).every(call => !call.args.includes("reset") && !call.args.includes("clean")));
+    assert.deepEqual((await readdir(f.session)).filter(name => name.startsWith("excluded-backup-")), []);
+  } finally { await f.cleanup(); }
+});
+
+test("restore cancels a stalled backup stream before reset", { timeout: 10_000 }, async () => {
+  const f = await fixture({ maxScanMs: 500 });
+  try {
+    await writeFile(path.join(f.cwd, "private.dat"), "historic");
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "before slow file", {});
+    await writeFile(path.join(f.cwd, ".gitignore"), "private.dat\n");
+    operations.stallBackupRead(true);
+    const calls = f.calls.length;
+    await assert.rejects(operations.restoreSnapshotCommit(f.pi, f.ctx, old, {}), /abort|exceeded.*ms/i);
+    assert.ok(f.calls.slice(calls).every(call => !call.args.includes("reset") && !call.args.includes("clean")));
+    assert.equal(await readFile(path.join(f.cwd, "private.dat"), "utf8"), "historic");
+    assert.deepEqual((await readdir(f.session)).filter(name => name.startsWith("excluded-backup-")), []);
+  } finally { await f.cleanup(); }
+});
+
+test("restore backs up an excluded tree that fits the scan budget", async () => {
+  const f = await fixture({ maxScanFiles: 64, maxScanDirs: 64, maxScanMs: 600_000 });
+  try {
+    await mkdir(path.join(f.cwd, "out"), { recursive: true });
+    for (let index = 0; index < 4; index += 1) {
+      await writeFile(path.join(f.cwd, "out", `tracked-${index}.txt`), `historic ${index}`);
+    }
+    const state: State = {};
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "small out", state);
+    await writeFile(path.join(f.cwd, ".gitignore"), "out/\n");
+    await operations.restoreSnapshotCommit(f.pi, f.ctx, old, {});
+    for (let index = 0; index < 4; index += 1) {
+      assert.equal(await readFile(path.join(f.cwd, "out", `tracked-${index}.txt`), "utf8"), `historic ${index}`);
+    }
+  } finally { await f.cleanup(); }
+});
+
+test("restore still preserves excluded descendants of tracked directories", async () => {
+  const f = await fixture();
+  try {
+    await mkdir(path.join(f.cwd, "dir"));
+    await writeFile(path.join(f.cwd, "dir", "tracked.txt"), "historic tracked");
+    const state: State = {};
+    const old = await operations.createSnapshotCommit(f.pi, f.ctx, "dir with file", state);
+    await writeFile(path.join(f.cwd, ".gitignore"), "dir/other.dat\n");
+    await writeFile(path.join(f.cwd, "dir", "other.dat"), "ignored sibling");
+    await operations.restoreSnapshotCommit(f.pi, f.ctx, old, {});
+    assert.equal(await readFile(path.join(f.cwd, "dir", "tracked.txt"), "utf8"), "historic tracked");
+    assert.equal(await readFile(path.join(f.cwd, "dir", "other.dat"), "utf8"), "ignored sibling");
   } finally { await f.cleanup(); }
 });
 

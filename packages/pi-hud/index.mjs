@@ -7,10 +7,12 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HOME = process.env.HOME || process.env.USERPROFILE || ".";
@@ -145,6 +147,35 @@ function resolvePython() {
   return process.platform === "win32" ? "pythonw" : "python3";
 }
 
+// A bare interpreter name is resolved from the child cwd on Windows before PATH,
+// so a workspace-planted pythonw.exe would start instead of Python. Check both
+// launch and real paths, but preserve the launch path for external virtualenvs.
+function resolvePythonExecutable() {
+  const candidate = resolvePython();
+  const workspace = realpathSync(process.cwd());
+  const inWorkspace = (target) => {
+    const location = relative(workspace, target);
+    return !location || (!isAbsolute(location) && location !== ".." && !location.startsWith(`..${sep}`));
+  };
+  const directories = isAbsolute(candidate) ? [""] : (process.env.PATH || "").split(delimiter).filter(isAbsolute);
+  const suffixes = process.platform === "win32" && !extname(candidate) ? [".exe"] : [""];
+  for (const directory of directories) {
+    for (const suffix of suffixes) {
+      try {
+        const executable = directory ? join(directory, candidate + suffix) : candidate;
+        // A venv's symlink must keep its argv[0]/pyvenv.cfg location. Checking
+        // the launch path too prevents workspace links to external binaries.
+        if (inWorkspace(executable) || inWorkspace(realpathSync(dirname(executable))) || inWorkspace(realpathSync(executable))) continue;
+        accessSync(executable, constants.X_OK);
+        if (statSync(executable).isFile()) return executable;
+      } catch {
+        // Try the next absolute PATH entry; never execute a lookup utility.
+      }
+    }
+  }
+  throw new Error("No Python interpreter found outside the workspace on absolute PATH entries");
+}
+
 function reportStartup(message) {
   try {
     mkdirSync(HUD_DIR, { recursive: true });
@@ -173,7 +204,8 @@ function startHUD() {
   }
   if (hudIsAlive() || hudProcess) return;
   try {
-    hudProcess = spawn(resolvePython(), [hudScript, "--managed"], {
+    hudProcess = spawn(resolvePythonExecutable(), [hudScript, "--managed"], {
+      cwd: extDir,
       env: { ...process.env, PI_HUD_DIR: HUD_DIR },
       detached: true,
       stdio: "ignore",
@@ -251,3 +283,7 @@ export default function piHUD(pi) {
   // session_shutdown is not the lifetime end of a Pi terminal. The shared HUD
   // must remain available for other terminals; the exit hook owns cleanup.
 }
+
+// Exported for tests: a bare interpreter name must never be resolved from the
+// workspace cwd on Windows, so the HUD verifies it in a trusted directory first.
+export { resolvePythonExecutable };

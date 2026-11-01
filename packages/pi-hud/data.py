@@ -14,12 +14,57 @@ def load_json(path):
         return None
 
 
+TAIL_BLOCK_SIZE = 65536
+MAX_TAIL_BYTES = 8 * 1024 * 1024
+
+
 def tail_jsonl(path, n=200):
+    """Return the last ``n`` lines without reading the whole session file.
+
+    Blocks are read backwards from the end of the file and only the decoded
+    tail is split, so a multi-byte character that straddles a block boundary
+    stays intact and a session that keeps growing never costs a full read.
+    One newline beyond ``n`` is collected so the leading fragment of the
+    window can be dropped when it is not a whole line.
+    """
+    if n <= 0:
+        return []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return list(deque(f, maxlen=n))
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            if not size:
+                return []
+            position = size
+            chunks = []
+            newlines = 0
+            read_bytes = 0
+            while position > 0 and newlines <= n and read_bytes < MAX_TAIL_BYTES:
+                step = min(TAIL_BLOCK_SIZE, position, MAX_TAIL_BYTES - read_bytes)
+                read_bytes += step
+                position -= step
+                f.seek(position)
+                chunk = f.read(step)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                newlines += chunk.count(b"\n")
+            data = b"".join(reversed(chunks))
+            if position > 0:
+                cut = data.find(b"\n")
+                data = data[cut + 1 :] if cut >= 0 else b""
     except OSError:
         return []
+    # Universal newlines, matching what iterating a text-mode file yields.
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    parts = text.split("\n")
+    if parts[-1] == "":
+        parts.pop()
+        lines = [part + "\n" for part in parts]
+    else:
+        lines = [part + "\n" for part in parts[:-1]]
+        if parts:
+            lines.append(parts[-1])
+    return lines[-n:]
 
 
 def iter_jsonl(path):
@@ -486,6 +531,130 @@ def _subagent_costs(lines):
     return tintin_total + external_total + fallback_total, async_sources, reported_sources
 
 
+def _entry_cost(entry):
+    if not isinstance(entry, dict):
+        return 0.0
+    if entry.get("type") in ("compaction", "branch_summary", "usage"):
+        return _usage_cost(entry.get("usage"))
+    message = entry.get("message")
+    if isinstance(message, dict) and message.get("role") in ("assistant", "toolResult"):
+        return _usage_cost(message.get("usage"))
+    return 0.0
+
+
+def _is_subagent_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("customType") in ("pi-hud:subagent-cost", "subagent-notification"):
+        return True
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return False
+    if message.get("role") == "toolResult":
+        return str(message.get("toolName") or "").lower() in SUBAGENT_TOOL_NAMES
+    if message.get("role") == "assistant":
+        return any(isinstance(call, dict) and call.get("type") == "toolCall"
+                   and str(call.get("name") or "").lower() in SUBAGENT_TOOL_NAMES
+                   for call in message.get("content") or [])
+    return False
+
+
+class _SessionReader:
+    """Append-only reader; rebuild on replacement, truncation or tail rewrite.
+
+    Only subagent events are retained for cross-run cost reconciliation. Main
+    conversation messages are reduced to a cost and a bounded display tail.
+    """
+    MAX_RECORD_BYTES = 1024 * 1024
+    MAX_TAIL_BYTES = MAX_TAIL_BYTES
+    MAX_REFRESH_BYTES = 8 * 1024 * 1024
+    # Reconciliation replays only these events, never the full conversation.
+    # Larger subagent workloads need a persistent attribution accumulator.
+    MAX_SUBAGENT_EVENTS = 20_000
+
+    def __init__(self):
+        self.path = None
+        self.identity = None
+        self.offset = 0
+        self.stamp = None
+        self.anchor = b""
+        self.cost = 0.0
+        self.events = []
+        self.event_bytes = 0
+        self.tail = deque(maxlen=2000)
+        self.tail_bytes = 0
+        self.warning = ""
+        self.pending = False
+        self.dropping_record = False
+
+    def read(self, path):
+        info = os.stat(path)
+        identity = (info.st_dev, info.st_ino)
+        stamp = (info.st_mtime_ns, info.st_size)
+        with open(path, "rb") as handle:
+            handle.seek(max(0, self.offset - len(self.anchor)))
+            same_anchor = handle.read(len(self.anchor)) == self.anchor
+            if (path != self.path or identity != self.identity or info.st_size < self.offset
+                    or not same_anchor or (info.st_size == self.offset and stamp != self.stamp)):
+                self.__init__()
+            self.path, self.identity, self.stamp = path, identity, stamp
+            handle.seek(self.offset)
+            refresh_start = self.offset
+            partial = ""
+            partial_entry = None
+            while handle.tell() - refresh_start < self.MAX_REFRESH_BYTES:
+                start = handle.tell()
+                raw = handle.readline(self.MAX_RECORD_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > self.MAX_RECORD_BYTES or self.dropping_record:
+                    self.warning = "HUD: oversized session record omitted; totals may be incomplete"
+                    self.dropping_record = not raw.endswith(b"\n")
+                    self.offset = handle.tell()
+                    continue
+                line = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                try:
+                    entry = json.loads(line)
+                except (ValueError, TypeError):
+                    entry = None
+                if not raw.endswith(b"\n"):
+                    # A writer may still be finishing this record. Count it
+                    # provisionally, and reread from its start on the next poll.
+                    partial, partial_entry = line, entry
+                    self.offset = start
+                    break
+                self.offset = handle.tell()
+                self.cost += _entry_cost(entry)
+                if _is_subagent_entry(entry):
+                    event_size = len(line.encode("utf-8"))
+                    if len(self.events) < self.MAX_SUBAGENT_EVENTS and self.event_bytes + event_size <= 16 * 1024 * 1024:
+                        self.events.append(line)
+                        self.event_bytes += event_size
+                    else:
+                        self.warning = "HUD: subagent attribution limit reached; totals may be incomplete"
+                if len(self.tail) == self.tail.maxlen:
+                    self.tail_bytes -= len(self.tail[0].encode("utf-8"))
+                self.tail.append(line)
+                self.tail_bytes += len(line.encode("utf-8"))
+                while self.tail and self.tail_bytes > self.MAX_TAIL_BYTES:
+                    self.tail_bytes -= len(self.tail.popleft().encode("utf-8"))
+            self.pending = not partial and self.offset < info.st_size
+            handle.seek(max(0, self.offset - 64))
+            self.anchor = handle.read(min(64, self.offset))
+        events = self.events
+        if _is_subagent_entry(partial_entry):
+            events = [*events, partial]
+        subagents, sources, reported = _subagent_costs(events)
+        lines = list(self.tail)
+        if partial:
+            lines.append(partial)
+        return (self.cost + _entry_cost(partial_entry), subagents, sources, reported), lines[-2000:]
+
+
+def _cost_and_subagent_costs(path):
+    return _SessionReader().read(path)[0]
+
+
 class SessionCache:
     def __init__(self, sessions_dir=None, models_json=None, model_config_json=None):
         home = os.path.expanduser("~")
@@ -509,6 +678,8 @@ class SessionCache:
         self._agent_active = False
         self._ctx_win = 0
         self._on_change = None
+        self._reader = _SessionReader()
+        self._data_warning = ""
 
     def _files(self):
         patterns = (
@@ -551,36 +722,21 @@ class SessionCache:
             if self._on_change:
                 self._on_change()
             return
-        mtime = os.path.getmtime(filepath)
-        if filepath != self._file or mtime != self._mtime:
+        info = os.stat(filepath)
+        mtime = (info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino)
+        if filepath != self._file or mtime != self._mtime or self._reader.pending:
             self._file = filepath
             self._mtime = mtime
-            self._lines = tail_jsonl(filepath, 2000)
-            self._cost = 0.0
-            for line in iter_jsonl(filepath):
-                try:
-                    entry = json.loads(line)
-                    if not isinstance(entry, dict):
-                        continue
-                    # Pi 1.0 records non-message usage (e.g. cache warming) as "usage" entries.
-                    if entry.get("type") in ("compaction", "branch_summary", "usage"):
-                        self._cost += _usage_cost(entry.get("usage"))
-                        continue
-                    message = entry.get("message", {})
-                    usage = message.get("usage") or {}
-                    role = message.get("role")
-                    if usage and (
-                        role == "assistant"
-                        or role == "toolResult"
-                    ):
-                        self._cost += _usage_cost(usage)
-                except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
-                    continue
+            costs, self._lines = self._reader.read(filepath)
+            self._data_warning = self._reader.warning or (
+                "HUD: loading session totals; data is incomplete" if self._reader.pending else ""
+            )
             (
+                self._cost,
                 self._subagents_cost,
                 self._async_sources,
                 self._reported_async_sources,
-            ) = _subagent_costs(iter_jsonl(filepath))
+            ) = costs
             self._agent_active = _agent_is_active(self._lines)
             if self._on_change:
                 self._on_change()
@@ -865,4 +1021,4 @@ class Collector:
         credential = auth.get(self._provider)
         if isinstance(credential, dict) and credential.get("expires", 0):
             auth_ok = datetime.now(timezone.utc).timestamp() * 1000 < credential["expires"]
-        return {"command": cmd, "tool": tool, "cmd_ts": cmd_ts, "last_act_ts": last_act, "agent_active": self._cache.agent_active, "tokens": tokens, "thinking": thinking, "provider": self._provider, "model": self._model, "auth_ok": auth_ok, "time": now.strftime("%H:%M:%S")}
+        return {"command": self._cache._data_warning or cmd, "data_warning": self._cache._data_warning, "tool": tool, "cmd_ts": cmd_ts, "last_act_ts": last_act, "agent_active": self._cache.agent_active, "tokens": tokens, "thinking": thinking, "provider": self._provider, "model": self._model, "auth_ok": auth_ok, "time": now.strftime("%H:%M:%S")}

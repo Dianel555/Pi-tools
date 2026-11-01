@@ -328,6 +328,7 @@ function hookEnvelope(
   toolName: string,
   input: Record<string, unknown>,
   response?: { content: unknown; isError: boolean },
+  trusted = false,
 ) {
   const edits = Array.isArray(input.edits)
     ? (input.edits as Array<{ oldText?: unknown; newText?: unknown }>)
@@ -343,6 +344,10 @@ function hookEnvelope(
       new_string: edits.map((edit) => (typeof edit.newText === "string" ? edit.newText : "")).join("\n"),
     },
     ...(response ? { tool_response: response.content, tool_error: response.isError } : {}),
+    // Hooks that execute workspace code (local Prettier, interpreters) must know
+    // whether Pi trusts this project. The host always sets this value itself, so
+    // a hook can never inherit a spoofed "trusted" from the environment.
+    project_trusted: trusted,
   };
 }
 
@@ -779,7 +784,7 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
         tool === "write" || tool === "edit"
           ? { path: join(extensionDir, ".pi-hook-test.txt"), content: "pi hook test" }
           : { command: "printf pi-hook-test" };
-      payload = hookEnvelope(tool, input, selected.event === "tool_result" ? { content: [], isError: false } : undefined);
+      payload = hookEnvelope(tool, input, selected.event === "tool_result" ? { content: [], isError: false } : undefined, hasProjectTrustMarker(ctx.cwd) && ctx.isProjectTrusted());
     } else {
       payload = lifecyclePayload(selected.event, ctx, SAMPLE_LIFECYCLE_FIELDS[selected.event]);
     }
@@ -1018,7 +1023,7 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (configError) return { block: true, reason: `Hook configuration error: ${configError}` };
     const toolName = event.toolName.toLowerCase();
-    const payload = hookEnvelope(toolName, event.input as Record<string, unknown>);
+    const payload = hookEnvelope(toolName, event.input as Record<string, unknown>, undefined, hasProjectTrustMarker(ctx.cwd) && ctx.isProjectTrusted());
     for (const hook of hooks.filter((candidate) => matchesHook(candidate, "tool_call", toolName))) {
       const result = await executeHook(hook, toolName, payload, ctx.cwd, ctx.signal);
       const denial = denialReason(parseHookResult(result.stdout));
@@ -1049,7 +1054,7 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
     const payload = hookEnvelope(toolName, event.input as Record<string, unknown>, {
       content: event.content,
       isError: event.isError,
-    });
+    }, hasProjectTrustMarker(ctx.cwd) && ctx.isProjectTrusted());
     const scopedRules = scopedRulesForTool(toolName, event.input, ctx.cwd);
     scopedRules.forEach((rule) => injectedScopedRules.add(rule.path));
     if (scopedRules.length > 0) updateStatus(ctx);
