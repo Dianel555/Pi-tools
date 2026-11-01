@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
@@ -355,9 +355,61 @@ test("syntax hook validates relative paths from the original workspace", () => {
       ["sample.sh", "echo ok", "if then"],
     ]) {
       writeFileSync(join(root, name), valid);
-      assert.equal(runHook("syntax-format-check.mjs", { tool_input: { path: name } }, root).status, 0);
+      const validResult = runHook("syntax-format-check.mjs", { tool_input: { path: name } }, root);
+      assert.equal(validResult.status, 0, `${name}: ${validResult.error?.message ?? ""}\n${validResult.stderr}`);
       writeFileSync(join(root, name), invalid);
-      assert.equal(runHook("syntax-format-check.mjs", { tool_input: { path: name } }, root).status, 2);
+      const invalidResult = runHook("syntax-format-check.mjs", { tool_input: { path: name } }, root);
+      assert.equal(invalidResult.status, 2, `${name}: ${invalidResult.error?.message ?? ""}\n${invalidResult.stderr}`);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("syntax hook validates shell scripts when Bash cannot access host paths", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi hook shell paths "));
+  try {
+    const workspace = join(root, "workspace with spaces");
+    const tools = join(root, "external tools");
+    mkdirSync(workspace);
+    mkdirSync(tools);
+    // An external executable-shaped file lets the hook's real resolver select
+    // the stub without needing WSL or running any workspace-controlled code.
+    const bash = join(tools, process.platform === "win32" ? "bash.exe" : "bash");
+    writeFileSync(bash, "stub");
+    chmodSync(bash, 0o755);
+    const preload = join(root, "bash-stub.cjs");
+    writeFileSync(preload, String.raw`
+const fs = require("node:fs");
+const child = require("node:child_process");
+const originalSpawn = child.spawnSync;
+child.spawnSync = (command, args, options) => {
+  if (command !== process.env.PI_TEST_BASH) return originalSpawn(command, args, options);
+  if (args.length === 1 && args[0] === "--version") return { status: 0, stdout: "bash", stderr: "" };
+  if (args.length !== 1 || args[0] !== "-n") return { status: 2, stdout: "", stderr: "host path unavailable" };
+  const fd = options.stdio?.[0];
+  if (typeof fd !== "number") return { status: 2, stdout: "", stderr: "missing script stdin" };
+  const source = fs.readFileSync(fd, "utf8");
+  if (source === "echo ok\n") return { status: 0, stdout: "", stderr: "" };
+  if (source === "if then\n") return { status: 2, stdout: "", stderr: "syntax error near then" };
+  return { status: 2, stdout: "", stderr: "unexpected script input" };
+};
+require("node:module").syncBuiltinESMExports();
+`);
+    const env: NodeJS.ProcessEnv = { ...process.env, PI_TEST_BASH: realpathSync(bash) };
+    // Windows environment variable names are case-insensitive; avoid duplicate
+    // PATH/Path entries so the resolver deterministically selects the stub.
+    for (const key of Object.keys(env)) if (key.toUpperCase() === "PATH") delete env[key];
+    env.PATH = `${tools}${delimiter}${process.env.PATH ?? ""}`;
+    for (const [name, source, expected] of [
+      ["valid script ü.sh", "echo ok\n", 0],
+      ["invalid script ü.sh", "if then\n", 2],
+    ] as const) {
+      writeFileSync(join(workspace, name), source);
+      const result = spawnSync(process.execPath, ["--require", preload, join(hooksDir, "syntax-format-check.mjs")], {
+        cwd: workspace, env, input: JSON.stringify({ tool_input: { path: name } }), encoding: "utf8",
+      });
+      assert.equal(result.status, expected, `${name}: ${result.error?.message ?? ""}\n${result.stderr}`);
+      if (expected === 2) assert.match(result.stderr, /syntax error/);
+      assert.equal(readFileSync(join(workspace, name), "utf8"), source);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

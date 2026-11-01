@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -34,12 +34,25 @@ function run(command, args, options = {}) {
   if (!executable) return { status: null, error: new Error(`validator unavailable: ${command}`) };
   return spawnSync(executable, args, {
     encoding: "utf8", windowsHide: true, timeout: 8000, cwd: options.workspace ? process.cwd() : trustedCwd,
-    ...(options.discardOutput ? { stdio: ["ignore", "ignore", "pipe"] } : {}),
+    stdio: [options.inputFd ?? (options.discardOutput ? "ignore" : "pipe"), options.discardOutput ? "ignore" : "pipe", "pipe"],
   });
 }
-function validate(command, args, discardOutput = false, workspace = false) {
-  const result = run(command, args, { discardOutput, workspace });
-  if (result.error || result.status !== 0) fail(result.error?.message || result.stderr || result.stdout || "validator failed");
+function validate(command, args, options = {}) {
+  let result;
+  try {
+    const fd = options.inputFile === undefined ? undefined : openSync(options.inputFile, "r");
+    try {
+      result = run(command, args, { ...options, inputFd: fd });
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  } catch (error) {
+    fail(`${options.inputFile ? `${options.inputFile}: ` : ""}${error.message}`);
+  }
+  if (result.error || result.status !== 0) {
+    const message = result.error?.message || result.stderr || result.stdout || "validator failed";
+    fail(`${options.inputFile ? `${options.inputFile}: ` : ""}${message}`);
+  }
 }
 
 let raw = "";
@@ -57,7 +70,9 @@ if ([".js", ".mjs", ".cjs"].includes(extension)) {
 } else if (extension === ".json") {
   try { JSON.parse(readFileSync(file, "utf8")); } catch (error) { fail(error.message); }
 } else if (extension === ".sh") {
-  if (run("bash", ["--version"]).status === 0) validate("bash", ["-n", file]);
+  // A WSL bash.exe cannot open a Windows path directly. Passing an open file
+  // as stdin also avoids loading an arbitrarily large script into memory.
+  if (run("bash", ["--version"]).status === 0) validate("bash", ["-n"], { inputFile: file });
 } else if (extension === ".py") {
   const candidates = process.platform === "win32" ? [["py", ["-3"]], ["python", []]] : [["python3", []], ["python", []]];
   const candidate = candidates.find(([command, prefix]) => run(command, [...prefix, "--version"]).status === 0);
@@ -75,5 +90,5 @@ if ([".js", ".mjs", ".cjs"].includes(extension)) {
 if (input.project_trusted === true && [".js", ".mjs", ".cjs", ".json", ".jsonc", ".md", ".yaml", ".yml", ".css", ".html"].includes(extension)) {
   const prettier = join(process.cwd(), "node_modules", "prettier", "bin", "prettier.cjs");
   // Validate with local Prettier; discard formatted stdout instead of rewriting the edit.
-  if (existsSync(prettier)) validate(process.execPath, [prettier, "--", file], true, true);
+  if (existsSync(prettier)) validate(process.execPath, [prettier, "--", file], { discardOutput: true, workspace: true });
 }
