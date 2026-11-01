@@ -31,10 +31,14 @@ const lstat: typeof originalLstat = (...args) => {
 };
 export function simulateNotDirectoryAt(value: string) { enotdirPath = value; }
 let stallRead = false;
-const createReadStream: typeof originalCreateReadStream = (...args) => stallRead
-  ? new PassThrough() as unknown as ReturnType<typeof originalCreateReadStream>
-  : originalCreateReadStream(...args);
-export function stallBackupRead(value: boolean) { stallRead = value; }
+let stalledReader: PassThrough | undefined;
+const createReadStream: typeof originalCreateReadStream = (...args) => {
+  if (!stallRead) return originalCreateReadStream(...args);
+  stalledReader = new PassThrough();
+  return stalledReader as unknown as ReturnType<typeof originalCreateReadStream>;
+};
+export function stallBackupRead(value: boolean) { stallRead = value; stalledReader = undefined; }
+export function stalledBackupReaderDestroyed() { return stalledReader?.destroyed; }
 let copyCount = 0, failCopy = 0, persistentCopyFailure = false;
 const cp: typeof originalCp = (...args) => {
   copyCount++;
@@ -53,6 +57,7 @@ const operations = await import(pathToFileURL(modulePath).href) as {
   default: typeof workspaceHistoryExtension;
   failCopyAt(n: number, persistent?: boolean): void;
   stallBackupRead(value: boolean): void;
+  stalledBackupReaderDestroyed(): boolean | undefined;
   simulateNotDirectoryAt(value: string): void;
   loadWorkspaceHistorySettings(ctx: ExtensionCommandContext): Promise<Settings>;
   evaluateWorkspaceHistoryAvailability(ctx: ExtensionCommandContext, state?: State): Promise<{ enabled: boolean; reason?: string }>;
@@ -682,6 +687,7 @@ test("restore cancels a stalled backup stream before reset", { timeout: 10_000 }
     operations.stallBackupRead(true);
     const calls = f.calls.length;
     await assert.rejects(operations.restoreSnapshotCommit(f.pi, f.ctx, old, {}), /abort|exceeded.*ms/i);
+    assert.equal(operations.stalledBackupReaderDestroyed(), true, "deadline must abort and destroy the actual stalled stream");
     assert.ok(f.calls.slice(calls).every(call => !call.args.includes("reset") && !call.args.includes("clean")));
     assert.equal(await readFile(path.join(f.cwd, "private.dat"), "utf8"), "historic");
     assert.deepEqual((await readdir(f.session)).filter(name => name.startsWith("excluded-backup-")), []);

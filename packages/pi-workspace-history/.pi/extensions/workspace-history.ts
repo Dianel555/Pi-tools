@@ -2286,9 +2286,17 @@ async function restoreSnapshotCommit(
             copiedBytes += chunk.length;
             if (copiedBytes > stats.size) reader.destroy(new Error("excluded file grew during backup"));
           });
-          await pipeline(reader, createWriteStream(destination, { mode: stats.mode }), {
-            signal: AbortSignal.timeout(remaining),
-          });
+          const controller = new AbortController();
+          // AbortSignal.timeout() is unref'ed: a stalled stream with no I/O
+          // handles can outlive the event loop before its deadline fires.
+          const timer = setTimeout(() => controller.abort(), remaining);
+          try {
+            await pipeline(reader, createWriteStream(destination, { mode: stats.mode }), {
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
           return false;
         },
       });
