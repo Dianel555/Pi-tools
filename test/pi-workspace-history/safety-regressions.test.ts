@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -139,6 +139,12 @@ async function fixture(config: Record<string, unknown> = {}, extension = workspa
       await events.get("message_start")?.({ message }, ctx);
       add({ id, type: "message", message });
     },
+    async restart({ evict = true } = {}) {
+      await events.get("session_shutdown")?.({}, ctx);
+      if (evict) await rename(session, path.join(root, "evicted-session"));
+      extension(pi);
+      await events.get("session_start")?.({ reason: "resume" }, ctx);
+    },
     navigationCount: () => navigationCount,
     async cleanup() {
       operations.failCopyAt(0);
@@ -196,6 +202,123 @@ test("undo and redo restore real files and update redo only after navigation suc
   } finally { await f.cleanup(); }
 });
 
+test("rewind checks the actual shadow HEAD before trusting clean status", async () => {
+  const f = await fixture();
+  try {
+    const checkpoint = f.commands.get("checkpoint")!.handler;
+    const file = path.join(f.cwd, "counter.txt");
+    await writeFile(file, "A");
+    await checkpoint("A", f.ctx);
+    await writeFile(file, "B");
+    await checkpoint("B", f.ctx);
+    const entries = f.ctx.sessionManager.getEntries();
+    assert.equal(entries[0]?.type, "custom");
+    const a = entries[0].data as { commit: string };
+    const b = entries[1]!;
+    const repo = path.join(f.session, "repo.git");
+    await operations.execGit(f.pi, f.ctx, ["--git-dir", repo, "--work-tree", f.cwd, "reset", "--hard", a.commit]);
+
+    await f.commands.get("rewind")!.handler(b.id, f.ctx);
+    assert.equal(await readFile(file, "utf8"), "A");
+    assert.equal(f.navigationCount(), 0);
+    assert.match(f.notices.at(-1) ?? "", /unsnapshotted changes/i);
+
+    await checkpoint("actual A", f.ctx);
+    const last = f.ctx.sessionManager.getEntries().at(-1);
+    assert.equal(last?.type, "custom");
+    assert.equal((last.data as { commit: string }).commit, a.commit);
+  } finally { await f.cleanup(); }
+});
+
+test("rebuilt shadow storage rejects a stale rewind target without starting restore", async () => {
+  const f = await fixture();
+  try {
+    const checkpoint = f.commands.get("checkpoint")!.handler;
+    const file = path.join(f.cwd, "counter.txt");
+    await writeFile(file, "current");
+    await checkpoint("current", f.ctx);
+    const current = f.ctx.sessionManager.getLeafId();
+    const missing = "1234567890abcdef1234567890abcdef12345678";
+    f.add({ id: "stale", type: "custom", customType: "workspace-history.snapshot",
+      data: { v: 1, kind: "baseline", commit: missing } });
+    await checkpoint("after stale entry", f.ctx);
+    const leaf = f.ctx.sessionManager.getLeafId();
+    const redoBefore = await readFile(path.join(f.session, "redo.json"), "utf8");
+    f.calls.length = 0;
+    await f.commands.get("rewind")!.handler("stale", f.ctx);
+    assert.match(f.notices.at(-1) ?? "", /target snapshot is no longer available/i);
+    assert.equal(f.ctx.sessionManager.getLeafId(), leaf);
+    assert.equal(f.navigationCount(), 0);
+    assert.equal(await readFile(file, "utf8"), "current");
+    assert.equal(await readFile(path.join(f.session, "redo.json"), "utf8"), redoBefore);
+    assert.equal(f.calls.some(({ args }) => args.some(a => ["status", "add", "reset", "clean"].includes(a))), false);
+    await f.commands.get("rewind")!.handler(current!, f.ctx);
+    assert.equal(f.ctx.sessionManager.getLeafId(), current);
+  } finally { await f.cleanup(); }
+});
+
+test("a resumed branch with a missing baseline takes a fresh one before editing", async () => {
+  const f = await fixture();
+  try {
+    const missing = "1234567890abcdef1234567890abcdef12345678";
+    f.add({ id: "stale", type: "custom", customType: "workspace-history.snapshot",
+      data: { v: 1, kind: "baseline", commit: missing } });
+    const file = path.join(f.cwd, "counter.txt");
+    await writeFile(file, "current");
+    await f.commands.get("rewind")!.handler("stale", f.ctx);
+    assert.match(f.notices.at(-1) ?? "", /snapshot is no longer available/i);
+    for (let i = 1; i <= 2; i++) {
+      await f.events.get("before_agent_start")!({ messageType: "user", prompt: `edit ${i}` }, f.ctx);
+      await f.message(`user-${i}`, "user", `edit ${i}`);
+      await f.message(`assistant-${i}`, "assistant");
+      await writeFile(file, `after ${i}`);
+      await f.events.get("turn_end")!({ message: { role: "assistant" }, messageEntryId: `assistant-${i}` }, f.ctx);
+    }
+    const baselines = f.ctx.sessionManager.getEntries().flatMap(e =>
+      e.type === "custom" && e.customType === "workspace-history.snapshot" && (e.data as { kind: string }).kind === "baseline"
+        ? [e.data as { commit: string }]
+        : [],
+    );
+    assert.equal(baselines.length, 2);
+    assert.equal(baselines[0]!.commit, missing);
+    const commit = baselines[1]!.commit;
+    const repo = path.join(f.session, "repo.git");
+    assert.equal(await operations.execGit(f.pi, f.ctx, ["--git-dir", repo, "show", `${commit}:counter.txt`]), "current");
+    await f.commands.get("undo")!.handler("", f.ctx);
+    await f.commands.get("undo")!.handler("", f.ctx);
+    assert.equal(await readFile(file, "utf8"), "current");
+  } finally { await f.cleanup(); }
+});
+
+test("rewinding and pruning a session preserves its recorded checkpoints", async () => {
+  const f = await fixture();
+  try {
+    const checkpoint = f.commands.get("checkpoint")!.handler;
+    const rewind = f.commands.get("rewind")!.handler;
+    const file = path.join(f.cwd, "counter.txt");
+    const repo = path.join(f.session, "repo.git");
+    const git = (...args: string[]) => operations.execGit(f.pi, f.ctx, ["--git-dir", repo, ...args]);
+    await writeFile(file, "A");
+    await checkpoint("A", f.ctx);
+    const a = f.ctx.sessionManager.getLeafId()!;
+    await writeFile(file, "B");
+    await checkpoint("B", f.ctx);
+    const b = f.ctx.sessionManager.getLeafId()!;
+
+    await rewind(a, f.ctx);
+    assert.equal(await readFile(file, "utf8"), "A");
+    await git("reflog", "expire", "--expire=now", "--all");
+    await git("gc", "--prune=now");
+    await rewind(b, f.ctx);
+    assert.equal(await readFile(file, "utf8"), "B");
+    assert.equal(f.ctx.sessionManager.getLeafId(), b);
+
+    await f.events.get("session_shutdown")?.({}, f.ctx);
+    const reusable = path.join(f.session, "..", "..", "repo.git");
+    assert.equal(await operations.execGit(f.pi, f.ctx, ["--git-dir", reusable, "for-each-ref", "refs/pi-workspace-history/"]), "");
+  } finally { await f.cleanup(); }
+});
+
 for (const run of ["custom", "user", "custom-edit"] as const) {
   test(`queued steering owns its snapshots after a ${run} response, including tool-result leaves`, async () => {
     const f = await turnFixture();
@@ -216,7 +339,9 @@ for (const run of ["custom", "user", "custom-edit"] as const) {
       await writeFile(path.join(f.cwd, "counter.txt"), activeValue);
       await f.events.get("turn_end")!({ message: { role: "assistant" }, messageEntryId: "active-assistant", toolResultEntryIds: [] }, f.ctx);
       if (custom) {
-        assert.equal(await readFile(snapshotFile, "utf8"), original, "a custom response must not consume queued user input");
+        const index = JSON.parse(await readFile(snapshotFile, "utf8"));
+        assert.deepEqual(index.turns, JSON.parse(original).turns, "a custom response must not consume queued user input");
+        assert.deepEqual(index.inheritedAssistantIds ?? [], run === "custom" ? ["active-assistant"] : []);
       } else {
         const activeTurns = JSON.parse(await readFile(snapshotFile, "utf8")).turns;
         assert.equal(activeTurns.at(-1).promptText, activePrompt, "queued input must not overwrite the active prompt");
@@ -339,6 +464,81 @@ async function recoveryFixture() {
   return { ...f, old };
 }
 
+test("resuming without a turn index refuses to restore old message nodes as their ancestor checkpoint", async () => {
+  const f = await fixture();
+  try {
+    const file = path.join(f.cwd, "counter.txt");
+    const checkpoint = f.commands.get("checkpoint")!.handler;
+    await writeFile(file, "A");
+    await checkpoint("A", f.ctx);
+    const a = f.ctx.sessionManager.getLeafId()!;
+    await f.message("user-b", "user", "make B");
+    await f.events.get("before_agent_start")!({ messageType: "user", prompt: "make B" }, f.ctx);
+    await f.events.get("message_start")?.({ message: { role: "assistant", content: [] } }, f.ctx);
+    await writeFile(file, "B");
+    // A display-only native custom message does not make the assistant a custom run.
+    f.add({ id: "custom-notice", type: "custom_message", customType: "notice" });
+    await f.message("assistant-b", "assistant");
+    await f.message("result-b", "toolResult");
+    await f.events.get("turn_end")!({ message: { role: "assistant" }, messageEntryId: "assistant-b", toolResultEntryIds: ["result-b"] }, f.ctx);
+    await f.events.get("agent_end")!({}, f.ctx);
+    await writeFile(file, "C");
+    await checkpoint("C", f.ctx);
+    await access(path.join(f.session, "turn-snapshots.json"));
+    await f.restart();
+    await access(path.resolve(f.session, "../../repo.git"));
+    await checkpoint("C after resume", f.ctx);
+    const leaf = f.ctx.sessionManager.getLeafId();
+    const redoFile = path.join(f.session, "redo.json");
+    const redo = JSON.stringify({ sessionId: "session", stack: [{ targetId: "assistant-b" }] });
+    await writeFile(redoFile, redo);
+    for (const id of ["assistant-b", "user-b", "result-b"]) {
+      await f.commands.get("rewind")!.handler(id, f.ctx);
+      assert.equal(await readFile(file, "utf8"), "C", id);
+      assert.equal(f.ctx.sessionManager.getLeafId(), leaf, id);
+      assert.equal(f.navigationCount(), 0, id);
+      assert.equal(await readFile(redoFile, "utf8"), redo, id);
+      assert.match(f.notices.at(-1) ?? "", /no snapshot|mapping.*unavailable/i);
+    }
+    await f.commands.get("redo")!.handler("", f.ctx);
+    assert.match(f.notices.at(-1) ?? "", /mapping.*unavailable/i);
+    assert.equal(await readFile(file, "utf8"), "C");
+    assert.equal(f.ctx.sessionManager.getLeafId(), leaf);
+    assert.equal(f.navigationCount(), 0);
+    assert.equal(await readFile(redoFile, "utf8"), redo);
+
+    // Native tree navigation can leave the current node looking unrelated to HEAD.
+    await f.ctx.navigateTree("assistant-b", { summarize: false });
+    await f.commands.get("rewind")!.handler(a, f.ctx);
+    assert.match(f.notices.at(-1) ?? "", /current workspace snapshot.*no longer available/i);
+    assert.equal(await readFile(file, "utf8"), "C");
+    assert.equal(f.ctx.sessionManager.getLeafId(), "assistant-b");
+    assert.equal(f.navigationCount(), 1);
+    assert.equal(await readFile(redoFile, "utf8"), redo);
+
+    await f.ctx.navigateTree(leaf!, { summarize: false });
+    await f.commands.get("rewind")!.handler(a, f.ctx);
+    assert.equal(await readFile(file, "utf8"), "A");
+    assert.equal(f.ctx.sessionManager.getLeafId(), a);
+  } finally { await f.cleanup(); }
+});
+
+test("undo does not skip an unrecorded current user turn even when HEAD matches", async () => {
+  const f = await turnFixture();
+  try {
+    await f.message("user-unrecorded", "user", "unrecorded request");
+    await f.message("assistant-unrecorded", "assistant");
+    const redoFile = path.join(f.session, "redo.json");
+    const redo = await readFile(redoFile, "utf8");
+    await f.commands.get("undo")!.handler("", f.ctx);
+    assert.equal(await readFile(path.join(f.cwd, "counter.txt"), "utf8"), "after");
+    assert.equal(f.ctx.sessionManager.getLeafId(), "assistant-unrecorded");
+    assert.equal(f.navigationCount(), 0);
+    assert.equal(await readFile(redoFile, "utf8"), redo);
+    assert.match(f.notices.at(-1) ?? "", /snapshot.*unavailable/i);
+  } finally { await f.cleanup(); }
+});
+
 for (const editsFiles of [false, true]) {
   test(`custom run ${editsFiles ? "with edits remains dirty" : "without edits still allows undo and redo"}`, async () => {
     const f = await turnFixture();
@@ -347,8 +547,9 @@ for (const editsFiles of [false, true]) {
       await f.events.get("turn_start")!({}, f.ctx);
       if (editsFiles) await writeFile(path.join(f.cwd, "counter.txt"), "custom edit");
       f.add({ id: "custom-assistant", type: "message", message: { role: "assistant", content: [] } });
-      await f.events.get("turn_end")!({ message: { role: "assistant" }, assistantEntryId: "custom-assistant", toolResultEntryIds: [] }, f.ctx);
+      await f.events.get("turn_end")!({ message: { role: "assistant" }, messageEntryId: "custom-assistant", toolResultEntryIds: [] }, f.ctx);
       await f.events.get("agent_end")!({}, f.ctx);
+      if (!editsFiles) await f.restart({ evict: false });
       const redoBefore = await readFile(path.join(f.session, "redo.json"), "utf8");
       await f.commands.get("undo")!.handler("", f.ctx);
       if (editsFiles) {

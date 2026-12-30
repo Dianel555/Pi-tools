@@ -1,6 +1,6 @@
 {
   "name": "@dianel/pi-workspace-history",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Real workspace undo/redo for Pi",
   "author": "Dianel555",
   "license": "MIT",
@@ -27,6 +27,7 @@
   ],
   "files": [
     ".pi/extensions/workspace-history.ts",
+    "scripts/dissociate-session.mjs",
     "assets",
     "README.md",
     "LICENSE"

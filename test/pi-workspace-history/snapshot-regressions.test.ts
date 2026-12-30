@@ -218,8 +218,8 @@ async function createCheckpointFixture(
     }
     if (args.includes("rev-parse")) {
       return args.includes("--verify")
-        ? { code: 1, stdout: "", stderr: "fatal: ambiguous argument 'HEAD'" }
-        : ok("snapshot-commit\n");
+        ? { code: 1, stdout: "", stderr: "" }
+        : ok("0123456789012345678901234567890123456789\n");
     }
     return ok();
   });
@@ -331,8 +331,8 @@ async function createReusableFixture(
     }
     if (args.includes("rev-parse")) {
       return args.includes("--verify")
-        ? { code: 1, stdout: "", stderr: "no HEAD" }
-        : ok("snapshot-commit\n");
+        ? { code: 1, stdout: "", stderr: "" }
+        : ok("0123456789012345678901234567890123456789\n");
     }
     return ok();
   });

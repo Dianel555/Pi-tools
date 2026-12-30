@@ -94,6 +94,7 @@ interface TurnSnapshotRecord {
 interface TurnSnapshotState {
   version: 1;
   turns: TurnSnapshotRecord[];
+  inheritedAssistantIds?: string[];
 }
 
 interface RedoItem {
@@ -119,7 +120,6 @@ interface RuntimeState {
   activeSessionToken?: string;
   activeSessionHeartbeat?: ReturnType<typeof setInterval>;
   lastCleanupAt?: number;
-  lastKnownShadowHead?: string;
   initialSnapshotCommit?: string;
   warmedBaselineCommit?: string;
   pendingBeforeSnapshotPrompt?: string;
@@ -135,11 +135,6 @@ interface RuntimeState {
   turnSnapshots?: TurnSnapshotState;
   disabledNoticeReason?: string;
   initializationNoticeShown?: boolean;
-}
-
-interface NavigationPrecheckResult {
-  currentLeafId?: string;
-  currentSnapshot?: WorkspaceSnapshot | CustomEntry<WorkspaceSnapshot>;
 }
 
 interface WorkspaceHistorySettings {
@@ -1275,6 +1270,7 @@ async function updateReusableShadowRepo(
   if (!(await exists(paths.reusableGitDir))) {
     await execGit(pi, ctx, [
       "clone",
+      "--no-local",
       "--bare",
       paths.shadowGitDir,
       paths.reusableGitDir,
@@ -1291,8 +1287,9 @@ async function updateReusableShadowRepo(
     "--git-dir",
     paths.reusableGitDir,
     "fetch",
+    "--no-tags",
     paths.shadowGitDir,
-    "+refs/*:refs/*",
+    "+refs/heads/*:refs/heads/*",
   ]);
   await logLine(
     ctx,
@@ -1837,6 +1834,10 @@ async function hasWorkspaceChanges(
   return changed;
 }
 
+function isFullGitObjectId(value: string): boolean {
+  return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value);
+}
+
 async function getHeadCommit(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -1845,9 +1846,49 @@ async function getHeadCommit(
   await assertWorkspaceHistoryEnabled(ctx, state, "getHeadCommit");
   await ensureShadowRepo(pi, ctx, state);
   const result = await execGitCommand(
-    pi, ctx, await gitArgs(ctx, state, "rev-parse", "--verify", "HEAD"), state,
+    pi, ctx, await gitArgs(ctx, state, "rev-parse", "--verify", "--quiet", "HEAD"), state,
   );
-  return result.code === 0 ? result.stdout.trim() : undefined;
+  const head = result.stdout.trim();
+  if (result.code === 0 && isFullGitObjectId(head) && !result.stderr.trim()) return head;
+  if (result.code === 1 && !head && !result.stderr.trim()) return undefined;
+  throw new Error(`Cannot read workspace history HEAD: ${result.stderr.trim() || head || `Git exit ${result.code}`}`);
+}
+
+async function isSnapshotCommitAvailable(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  commit: string,
+  state?: RuntimeState,
+): Promise<boolean> {
+  if (!isFullGitObjectId(commit)) {
+    throw new Error("Invalid workspace history snapshot object ID");
+  }
+  await ensureShadowRepo(pi, ctx, state);
+  const result = await execGitCommand(
+    pi, ctx,
+    await gitArgs(ctx, state, "rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}^{object}`),
+    state,
+  );
+  if (result.code === 1 && !result.stdout.trim() && !result.stderr.trim()) return false;
+  if (result.code !== 0 || result.stdout.trim() !== commit || result.stderr.trim()) {
+    throw new Error(`Cannot verify workspace history snapshot ${commit}: ${result.stderr.trim() || `unexpected Git response (exit ${result.code})`}`);
+  }
+  if (await execGit(pi, ctx, await gitArgs(ctx, state, "cat-file", "-t", commit)) !== "commit") {
+    throw new Error(`Workspace history snapshot ${commit} is not a commit`);
+  }
+  await execGit(pi, ctx, await gitArgs(ctx, state, "cat-file", "-e", `${commit}^{tree}`));
+  return true;
+}
+
+async function pinSnapshotCommit(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  state: RuntimeState,
+  commit: string,
+): Promise<void> {
+  if (!isFullGitObjectId(commit)) throw new Error("Invalid workspace history snapshot object ID");
+  // Reset moves HEAD; an entry in the session log is not a Git GC root.
+  await execGit(pi, ctx, await gitArgs(ctx, state, "update-ref", "--no-deref", `refs/pi-workspace-history/snapshots/${commit}`, commit));
 }
 
 async function ensureShadowRepo(
@@ -1871,6 +1912,7 @@ async function ensureShadowRepo(
     await quarantineInvalidShadowGitDir(ctx, paths.shadowGitDir, state);
   }
 
+  if (state) state.cachedExcludeSource = undefined;
   const reusableGitDir = await findReusableShadowGitDir(pi, ctx, state);
   if (reusableGitDir) {
     await execGit(pi, ctx, [
@@ -1935,11 +1977,7 @@ async function createSnapshotCommit(
     await ensureShadowRepo(pi, ctx, state);
     await pruneShadowIndexForIgnoreChanges(pi, ctx, state);
     if (!assumeDirty) {
-      const currentHead =
-        state?.lastKnownShadowHead ?? (await getHeadCommit(pi, ctx, state));
-      if (state && currentHead) {
-        state.lastKnownShadowHead = currentHead;
-      }
+      const currentHead = await getHeadCommit(pi, ctx, state);
       if (currentHead && !(await hasWorkspaceChanges(pi, ctx, state))) {
         await touchWorkspaceAndSessionMeta(ctx, state);
         scheduleCleanup(ctx, state);
@@ -1972,9 +2010,6 @@ async function createSnapshotCommit(
       ctx,
       await gitArgs(ctx, state, "rev-parse", "HEAD"),
     );
-    if (state) {
-      state.lastKnownShadowHead = commit;
-    }
     await logLine(
       ctx,
       `snapshot commit created label=${label} commit=${commit} ${elapsedMs(startedAt)}ms`,
@@ -2248,7 +2283,6 @@ async function restoreSnapshotCommit(
       ...protectedPaths,
     ]);
     await execGit(pi, ctx, await gitArgs(ctx, state, "reset", "--hard", targetCommit));
-    if (state) state.lastKnownShadowHead = targetCommit;
     await execGit(pi, ctx, await gitArgs(
       ctx, state, "clean", "-fd",
       // Guard the full excluded set, including ignored siblings outside the backup.
@@ -2473,19 +2507,11 @@ async function readTurnSnapshotState(
       await writeJsonFile(paths.turnSnapshotsFile, snapshots);
     }
   }
-  const normalized =
-    snapshots.turns.length > 0
-      ? snapshots
-      : {
-          version: 1 as const,
-          turns: [],
-        };
-
   if (state) {
-    state.turnSnapshots = normalized;
+    state.turnSnapshots = snapshots;
   }
 
-  return normalized;
+  return snapshots;
 }
 
 async function writeTurnSnapshotState(
@@ -2595,7 +2621,7 @@ function hasSnapshotData(
 
 function isUserMessageEntry(
   entry: SessionEntry | undefined,
-): entry is SessionMessageEntry {
+): entry is SessionMessageEntry & { message: { role: "user" } } {
   return entry?.type === "message" && entry.message.role === "user";
 }
 
@@ -2694,90 +2720,32 @@ function getSnapshotCommit(
   return hasSnapshotData(entry) ? entry.data.commit : undefined;
 }
 
-function findLastAfterSnapshot(
-  ctx: ExtensionContext,
-  state?: RuntimeState,
-): WorkspaceSnapshot | undefined {
-  let currentId = ctx.sessionManager.getLeafId();
-  while (currentId) {
-    const entry = ctx.sessionManager.getEntry(currentId);
-    if (!entry) {
-      return undefined;
-    }
-
-    const resolved = findAfterSnapshotForMessageAnchor(ctx, entry, state);
-    if (resolved) {
-      return resolved;
-    }
-
-    currentId = entry.parentId ?? null;
-  }
-
-  const turns = getTurnSnapshots(state);
-  const turn = turns[turns.length - 1];
-  return turn
-    ? {
-        v: 1,
-        kind: "after",
-        commit: turn.afterCommit,
-        turnId: turn.turnId,
-        promptText: turn.promptText,
-        userEntryId: turn.userEntryId,
-        assistantEntryId: turn.assistantEntryId,
-        createdAt: turn.createdAt,
-      }
-    : undefined;
-}
-
 function isSlashCommandPrompt(promptText: string | undefined): boolean {
   return (
     typeof promptText === "string" && promptText.trimStart().startsWith("/")
   );
 }
 
+// null means an unavailable mapping blocks this branch, not that it has no turns.
 function findUndoTargetAfterSnapshot(
   ctx: ExtensionContext,
-  state?: RuntimeState,
-): WorkspaceSnapshot | undefined {
-  const currentLeafId = ctx.sessionManager.getLeafId();
-  if (currentLeafId) {
-    const currentEntry = ctx.sessionManager.getEntry(currentLeafId);
-    if (currentEntry && !isSnapshotEntry(currentEntry)) {
-      const resolved = findAfterSnapshotForMessageAnchor(
-        ctx,
-        currentEntry,
-        state,
-      );
-      if (resolved) {
-        return resolved;
-      }
-    }
-  }
-
-  return findLastAfterSnapshot(ctx, state);
-}
-
-function findAfterSnapshotOnCurrentBranch(
-  ctx: ExtensionContext,
-  state?: RuntimeState,
-): WorkspaceSnapshot | undefined {
+  state: RuntimeState,
+): WorkspaceSnapshot | null | undefined {
   let currentId = ctx.sessionManager.getLeafId();
   while (currentId) {
     const entry = ctx.sessionManager.getEntry(currentId);
-    if (!entry) {
-      return undefined;
+    if (!entry) return null;
+    if (isUserMessageEntry(entry)) {
+      // A user node represents the state before that request, not its result.
+      return findBeforeSnapshotForUserEntry(entry.id, state) ? undefined : null;
     }
-
-    if (!isSnapshotEntry(entry)) {
-      const resolved = findAfterSnapshotForMessageAnchor(ctx, entry, state);
-      if (resolved) {
-        return resolved;
-      }
+    if (isAssistantMessageEntry(entry)) {
+      const after = findAfterSnapshotForAssistant(entry.id, state);
+      if (after) return after;
+      if (!canInheritAssistantSnapshot(entry.id, state)) return null;
     }
-
-    currentId = entry.parentId ?? null;
+    currentId = entry.parentId;
   }
-
   return undefined;
 }
 
@@ -2801,57 +2769,31 @@ function findTurnSnapshotByUserEntryId(
 
 function isAssistantMessageEntry(
   entry: SessionEntry | undefined,
-): entry is SessionMessageEntry {
+): entry is SessionMessageEntry & { message: { role: "assistant" } } {
   return entry?.type === "message" && entry.message.role === "assistant";
 }
 
-function findAfterSnapshotForMessageAnchor(
-  _ctx: ExtensionContext,
-  entry: SessionEntry | undefined,
-  state?: RuntimeState,
+function findAfterSnapshotForAssistant(
+  assistantEntryId: string,
+  state: RuntimeState,
 ): WorkspaceSnapshot | undefined {
-  if (!entry || entry.type !== "message") {
-    return undefined;
-  }
+  const turn = findTurnSnapshotByAssistantEntryId(assistantEntryId, state);
+  return turn
+    ? {
+        v: 1,
+        kind: "after",
+        commit: turn.afterCommit,
+        turnId: turn.turnId,
+        promptText: turn.promptText,
+        userEntryId: turn.userEntryId,
+        assistantEntryId: turn.assistantEntryId,
+        createdAt: turn.createdAt,
+      }
+    : undefined;
+}
 
-  const messageEntry = entry as SessionMessageEntry & {
-    id: string;
-    message: { role: string };
-  };
-
-  if (messageEntry.message.role === "user") {
-    const turn = findTurnSnapshotByUserEntryId(messageEntry.id, state);
-    return turn
-      ? {
-          v: 1,
-          kind: "after",
-          commit: turn.afterCommit,
-          turnId: turn.turnId,
-          promptText: turn.promptText,
-          userEntryId: turn.userEntryId,
-          assistantEntryId: turn.assistantEntryId,
-          createdAt: turn.createdAt,
-        }
-      : undefined;
-  }
-
-  if (messageEntry.message.role === "assistant") {
-    const turn = findTurnSnapshotByAssistantEntryId(messageEntry.id, state);
-    return turn
-      ? {
-          v: 1,
-          kind: "after",
-          commit: turn.afterCommit,
-          turnId: turn.turnId,
-          promptText: turn.promptText,
-          userEntryId: turn.userEntryId,
-          assistantEntryId: turn.assistantEntryId,
-          createdAt: turn.createdAt,
-        }
-      : undefined;
-  }
-
-  return undefined;
+function canInheritAssistantSnapshot(id: string, state: RuntimeState): boolean {
+  return state.turnSnapshots?.inheritedAssistantIds?.includes(id) === true;
 }
 
 function findBeforeSnapshotForUserEntry(
@@ -2873,72 +2815,47 @@ function findBeforeSnapshotForUserEntry(
     : undefined;
 }
 
-function findNearestSnapshotOnChain(
+function resolveSnapshotForTreeTarget(
   ctx: ExtensionContext,
-  startId: string | null | undefined,
-  state?: RuntimeState,
-): WorkspaceSnapshot | CustomEntry<WorkspaceSnapshot> | undefined {
-  let currentId = startId ?? null;
+  targetId: string | null,
+  state: RuntimeState,
+): WorkspaceSnapshot | undefined {
+  let currentId = targetId;
   while (currentId) {
-    const entry: SessionEntry | undefined =
-      ctx.sessionManager.getEntry(currentId);
-    if (!entry) {
-      return undefined;
+    const entry = ctx.sessionManager.getEntry(currentId);
+    if (!entry) return undefined;
+    if (isSnapshotEntry(entry)) return entry.data;
+    if (isUserMessageEntry(entry)) {
+      return findBeforeSnapshotForUserEntry(entry.id, state);
     }
-    if (isSnapshotEntry(entry)) {
-      return entry;
+    if (isAssistantMessageEntry(entry)) {
+      const after = findAfterSnapshotForAssistant(entry.id, state);
+      if (after) return after;
+      if (!canInheritAssistantSnapshot(entry.id, state)) return undefined;
     }
-    // Custom runs and tool results can leave an unanchored leaf. The nearest
-    // recorded turn is newer than an older baseline on that same parent chain.
-    const turnSnapshot = findAfterSnapshotForMessageAnchor(ctx, entry, state);
-    if (turnSnapshot) return turnSnapshot;
     currentId = entry.parentId;
   }
   return undefined;
 }
 
-function resolveSnapshotForTreeTarget(
-  ctx: ExtensionContext,
-  targetId: string,
-  state?: RuntimeState,
-): WorkspaceSnapshot | CustomEntry<WorkspaceSnapshot> | undefined {
-  const target = ctx.sessionManager.getEntry(targetId);
-  if (!target) {
-    return undefined;
+function findBaselineOnCurrentBranch(ctx: ExtensionContext): WorkspaceSnapshot | undefined {
+  const branch = ctx.sessionManager.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (isSnapshotEntry(entry) && hasSnapshotData(entry) && entry.data.kind === "baseline") {
+      return entry.data;
+    }
   }
-
-  if (isSnapshotEntry(target)) {
-    return target;
-  }
-
-  if (isUserMessageEntry(target)) {
-    return (
-      findBeforeSnapshotForUserEntry(target.id, state) ??
-      findNearestSnapshotOnChain(ctx, target.parentId, state)
-    );
-  }
-
-  return (
-    findAfterSnapshotForMessageAnchor(ctx, target, state) ??
-    findNearestSnapshotOnChain(ctx, targetId, state)
-  );
+  return undefined;
 }
 
-async function ensureBaselineSnapshot(
+async function appendBaselineSnapshot(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  state?: RuntimeState,
-  commitOverride?: string,
+  state: RuntimeState,
+  commit: string,
 ): Promise<void> {
-  const existing = getSnapshotEntries(ctx).find(
-    (entry) => hasSnapshotData(entry) && entry.data.kind === "baseline",
-  );
-  if (existing) {
-    return;
-  }
-
-  const commit =
-    commitOverride ?? (await createSnapshotCommit(pi, ctx, "baseline", state));
+  await pinSnapshotCommit(pi, ctx, state, commit);
   pi.appendEntry<WorkspaceSnapshot>(SNAPSHOT_TYPE, {
     v: 1,
     kind: "baseline",
@@ -2967,13 +2884,7 @@ async function isWorkspaceDirtyAgainstCommit(
   );
   await ensureShadowRepo(pi, ctx, state);
 
-  const headCommit =
-    state?.lastKnownShadowHead === commit
-      ? state.lastKnownShadowHead
-      : await getHeadCommit(pi, ctx, state);
-  if (state && headCommit) {
-    state.lastKnownShadowHead = headCommit;
-  }
+  const headCommit = await getHeadCommit(pi, ctx, state);
   if (headCommit === commit) {
     const changed = await hasWorkspaceChanges(pi, ctx, state);
     await logLine(
@@ -3019,18 +2930,17 @@ async function isWorkspaceDirtyAgainstCommit(
   return changed;
 }
 
-async function isWorkspaceDirtyAgainstSnapshot(
+async function getNavigationAnchorCommit(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  snapshot: WorkspaceSnapshot | CustomEntry<WorkspaceSnapshot> | undefined,
-  state?: RuntimeState,
-): Promise<boolean> {
-  const snapshotData = getResolvedSnapshotData(snapshot);
-  // Undoing the first user entry leaves a null leaf, but Git still records the
-  // restored baseline. Never interpret a missing tree node as a clean workspace.
-  const commit = snapshotData?.commit ?? state?.lastKnownShadowHead ??
-    await getHeadCommit(pi, ctx, state);
-  return commit ? isWorkspaceDirtyAgainstCommit(pi, ctx, commit, state) : false;
+  currentLeafId: string | null,
+  state: RuntimeState,
+): Promise<string | undefined> {
+  // After the first undo, a null leaf still has the restored baseline in HEAD.
+  const commit = currentLeafId === null
+    ? await getHeadCommit(pi, ctx, state)
+    : resolveSnapshotForTreeTarget(ctx, currentLeafId, state)?.commit;
+  return commit && await isSnapshotCommitAvailable(pi, ctx, commit, state) ? commit : undefined;
 }
 
 async function restoreResolvedSnapshot(
@@ -3106,20 +3016,16 @@ async function ensureNoUnsnapshottedChanges(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   source: string,
-  state?: RuntimeState,
-): Promise<NavigationPrecheckResult | undefined> {
-  const currentLeafId = ctx.sessionManager.getLeafId() ?? undefined;
-  const currentSnapshot = currentLeafId
-    ? resolveSnapshotForTreeTarget(ctx, currentLeafId, state)
-    : undefined;
-
+  state: RuntimeState,
+): Promise<boolean> {
+  const currentLeafId = ctx.sessionManager.getLeafId();
   try {
-    const dirty = await isWorkspaceDirtyAgainstSnapshot(
-      pi,
-      ctx,
-      currentSnapshot,
-      state,
-    );
+    const commit = await getNavigationAnchorCommit(pi, ctx, currentLeafId, state);
+    if (!commit) {
+      ctx.ui.notify("The current workspace snapshot is no longer available. Run /checkpoint before navigating.", "error");
+      return false;
+    }
+    const dirty = await isWorkspaceDirtyAgainstCommit(pi, ctx, commit, state);
     if (dirty) {
       await logLine(
         ctx,
@@ -3130,22 +3036,22 @@ async function ensureNoUnsnapshottedChanges(
         "The workspace has unsnapshotted changes. Run /checkpoint first, or clean them up before switching.",
         "error",
       );
-      return undefined;
+      return false;
     }
   } catch (error) {
     await logLine(
       ctx,
       `${source} dirty-check failed currentLeaf=${currentLeafId} error=${String(error)}`,
       state,
-    );
+    ).catch(() => undefined);
     ctx.ui.notify(
       "Workspace dirty check failed. Navigation cancelled.",
       "error",
     );
-    return undefined;
+    return false;
   }
 
-  return { currentLeafId, currentSnapshot };
+  return true;
 }
 
 async function ensureWorkspaceHistoryAvailable(
@@ -3316,13 +3222,11 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       await clearRedoStack(ctx, state);
 
       const turnId = randomUUID();
-      const hasBaseline = getSnapshotEntries(ctx).some(
-        (entry) => hasSnapshotData(entry) && entry.data.kind === "baseline",
-      );
-      const isFirstSnapshot = !hasBaseline;
+      const baseline = findBaselineOnCurrentBranch(ctx);
+      const needsBaseline = !baseline || !(await isSnapshotCommitAvailable(pi, ctx, baseline.commit, state));
       let commit: string;
 
-      if (isFirstSnapshot) {
+      if (needsBaseline) {
         await logLine(
           ctx,
           `before snapshot start turn=${turnId} first=true prompt=${String(promptText ?? "")}`,
@@ -3345,6 +3249,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         const warmedCommit = state.warmedBaselineCommit;
         if (
           warmedCommit &&
+          await isSnapshotCommitAvailable(pi, ctx, warmedCommit, state) &&
           !(await isWorkspaceDirtyAgainstCommit(pi, ctx, warmedCommit, state))
         ) {
           commit = warmedCommit;
@@ -3352,7 +3257,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
           if (warmedCommit) {
             await logLine(
               ctx,
-              `discard warm baseline commit=${warmedCommit} reason=workspace-changed`,
+              `discard warm baseline commit=${warmedCommit} reason=missing-or-workspace-changed`,
               state,
             );
           }
@@ -3366,15 +3271,15 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state.initialSnapshotCommit = commit;
         state.warmedBaselineCommit = undefined;
         state.baselineWarmupGeneration = undefined;
-        await ensureBaselineSnapshot(pi, ctx, state, commit);
+        await appendBaselineSnapshot(pi, ctx, state, commit);
       } else {
         await logLine(
           ctx,
           `before snapshot start turn=${turnId} first=false prompt=${String(promptText ?? "")}`,
           state,
         );
-        const previousAfter = findAfterSnapshotOnCurrentBranch(ctx, state);
-        if (previousAfter) {
+        const previousAfter = findUndoTargetAfterSnapshot(ctx, state);
+        if (previousAfter && await isSnapshotCommitAvailable(pi, ctx, previousAfter.commit, state)) {
           const changedSincePreviousAfter = await isWorkspaceDirtyAgainstCommit(
             pi,
             ctx,
@@ -3595,8 +3500,27 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state.pendingPromptText = undefined;
         return;
       }
+      if (state.customRun) {
+        const id = event.messageEntryId ?? ctx.sessionManager.getLeafId();
+        const assistant = id ? ctx.sessionManager.getEntry(id) : undefined;
+        if (!isAssistantTurnMessage(event.message) || !isAssistantMessageEntry(assistant)) return;
+
+        // A custom_message entry alone does not prove which run owns an assistant.
+        // Record inheritance only when the actual custom run left the files unchanged.
+        const anchor = resolveSnapshotForTreeTarget(ctx, assistant.parentId, state);
+        if (!anchor || !(await isSnapshotCommitAvailable(pi, ctx, anchor.commit, state)) ||
+            await isWorkspaceDirtyAgainstCommit(pi, ctx, anchor.commit, state)) return;
+
+        const snapshots = await readTurnSnapshotState(ctx, state);
+        if (!canInheritAssistantSnapshot(assistant.id, state)) {
+          await writeTurnSnapshotState(ctx, {
+            ...snapshots,
+            inheritedAssistantIds: [...(snapshots.inheritedAssistantIds ?? []), assistant.id],
+          }, state);
+        }
+        return;
+      }
       if (
-        state.customRun ||
         !state.pendingTurnId ||
         !state.pendingBeforeCommit ||
         !state.pendingUserEntryId
@@ -3656,6 +3580,10 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         );
       }
 
+      await pinSnapshotCommit(pi, ctx, state, state.pendingBeforeCommit);
+      if (commit !== state.pendingBeforeCommit) {
+        await pinSnapshotCommit(pi, ctx, state, commit);
+      }
       const snapshots = await readTurnSnapshotState(ctx, state);
       const createdAt = new Date().toISOString();
       snapshots.turns = snapshots.turns.filter(
@@ -3718,20 +3646,15 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       if (!(await ensureWorkspaceHistoryAvailable(ctx, state, "undo"))) {
         return;
       }
-      const precheck = await ensureNoUnsnapshottedChanges(
-        pi,
-        ctx,
-        "undo",
-        state,
-      );
-      if (!precheck) {
-        return;
-      }
-
+      const currentLeafId = ctx.sessionManager.getLeafId();
       const after = findUndoTargetAfterSnapshot(ctx, state);
       if (!after?.userEntryId) {
         await logLine(ctx, "undo no-op: no after snapshot", state);
-        ctx.ui.notify("Nothing to undo.", "info");
+        if (after === null) {
+          ctx.ui.notify("The current turn's workspace snapshot mapping is unavailable. Undo cancelled.", "error");
+        } else {
+          ctx.ui.notify("Nothing to undo.", "info");
+        }
         return;
       }
 
@@ -3741,14 +3664,16 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state,
       );
 
-      const snapshotData = getResolvedSnapshotData(
-        resolveSnapshotForTreeTarget(ctx, after.userEntryId, state),
-      );
-      if (!snapshotData || !(await doRewind(pi, ctx, state, after.userEntryId, snapshotData, "undo"))) {
+      const snapshotData = resolveSnapshotForTreeTarget(ctx, after.userEntryId, state);
+      if (!snapshotData) {
+        ctx.ui.notify("The target workspace snapshot mapping is unavailable. Undo cancelled.", "error");
         return;
       }
-      if (precheck.currentLeafId) {
-        await pushRedoTarget(ctx, precheck.currentLeafId, state);
+      if (!(await doRewind(pi, ctx, state, after.userEntryId, snapshotData, "undo"))) {
+        return;
+      }
+      if (currentLeafId) {
+        await pushRedoTarget(ctx, currentLeafId, state);
       }
       const userText = extractUserText(ctx.sessionManager.getEntry(after.userEntryId));
       if (userText) ctx.ui.setEditorText(userText);
@@ -3764,16 +3689,6 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       if (!(await ensureWorkspaceHistoryAvailable(ctx, state, "redo"))) {
         return;
       }
-      const precheck = await ensureNoUnsnapshottedChanges(
-        pi,
-        ctx,
-        "redo",
-        state,
-      );
-      if (!precheck) {
-        return;
-      }
-
       const redo = await peekRedoTarget(ctx, state);
       if (!redo) {
         await logLine(ctx, "redo no-op: empty stack", state);
@@ -3787,10 +3702,12 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
         state,
       );
 
-      const snapshotData = getResolvedSnapshotData(
-        resolveSnapshotForTreeTarget(ctx, redo.targetId, state),
-      );
-      if (!snapshotData || !(await doRewind(pi, ctx, state, redo.targetId, snapshotData, "redo"))) {
+      const snapshotData = resolveSnapshotForTreeTarget(ctx, redo.targetId, state);
+      if (!snapshotData) {
+        ctx.ui.notify("The target workspace snapshot mapping is unavailable. Redo cancelled.", "error");
+        return;
+      }
+      if (!(await doRewind(pi, ctx, state, redo.targetId, snapshotData, "redo"))) {
         return;
       }
       await popRedoTarget(ctx, state);
@@ -3812,6 +3729,7 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       const label = args.trim() || "manual checkpoint";
       const commit = await createSnapshotCommit(pi, ctx, label, state);
 
+      await pinSnapshotCommit(pi, ctx, state, commit);
       pi.appendEntry<WorkspaceSnapshot>(SNAPSHOT_TYPE, {
         v: 1,
         kind: "manual",
@@ -3842,10 +3760,9 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
       if (directId) {
         await ctx.waitForIdle();
         const targetId = directId;
-        const snapshot = resolveSnapshotForTreeTarget(ctx, targetId, state);
-        const snapshotData = getResolvedSnapshotData(snapshot);
+        const snapshotData = resolveSnapshotForTreeTarget(ctx, targetId, state);
         if (!snapshotData) {
-          ctx.ui.notify("No snapshot for that entry.", "error");
+          ctx.ui.notify("The target workspace snapshot mapping is unavailable.", "error");
           return;
         }
         await doRewind(pi, ctx, state, targetId, snapshotData);
@@ -3903,10 +3820,9 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
 
       await ctx.waitForIdle();
 
-      const snapshot = resolveSnapshotForTreeTarget(ctx, targetId, state);
-      const snapshotData = getResolvedSnapshotData(snapshot);
+      const snapshotData = resolveSnapshotForTreeTarget(ctx, targetId, state);
       if (!snapshotData) {
-        ctx.ui.notify("No snapshot for this node.", "error");
+        ctx.ui.notify("The target workspace snapshot mapping is unavailable.", "error");
         return;
       }
 
@@ -3924,28 +3840,21 @@ export default function workspaceHistoryExtension(pi: ExtensionAPI) {
     operation: "undo" | "redo" | "rewind" = "rewind",
   ): Promise<boolean> {
     const label = operation[0]!.toUpperCase() + operation.slice(1);
-    const originalMatcher = await getSnapshotIgnoreMatcher(ctx, state);
-    const currentLeafId = ctx.sessionManager.getLeafId();
-    const currentSnapshot = currentLeafId
-      ? resolveSnapshotForTreeTarget(ctx, currentLeafId, state)
-      : undefined;
-
-    // Dirty guard
     try {
-      const dirty = await isWorkspaceDirtyAgainstSnapshot(
-        pi,
-        ctx,
-        currentSnapshot,
-        state,
-      );
-      if (dirty) {
-        ctx.ui.notify("Unsnapshotted changes. Run /checkpoint first.", "error");
+      if (!(await isSnapshotCommitAvailable(pi, ctx, snapshotData.commit, state))) {
+        ctx.ui.notify("The target snapshot is no longer available in this session's workspace history.", "error");
         return false;
       }
-    } catch {
-      ctx.ui.notify("Workspace check failed.", "error");
+    } catch (error) {
+      await logLine(ctx, `${operation} snapshot verification failed target=${targetId} error=${String(error)}`, state)
+        .catch(() => undefined);
+      ctx.ui.notify("Unable to verify the target workspace snapshot. Navigation cancelled.", "error");
       return false;
     }
+    if (!(await ensureNoUnsnapshottedChanges(pi, ctx, operation, state))) return false;
+
+    const originalMatcher = await getSnapshotIgnoreMatcher(ctx, state);
+    const currentLeafId = ctx.sessionManager.getLeafId();
 
     // Restore workspace files
     let rollbackCommit: string;

@@ -151,6 +151,22 @@ After installing into an already-running Pi session, run `/reload`. Then test wi
 /checkpoint test
 ```
 
+## Recovering a legacy shared session repository before pruning
+
+Older versions could create `sessions/<session-id>/repo.git` with an `objects/info/alternates` file pointing to another Git object store. A snapshot ref in the session cannot protect objects from cleanup in that other store. Newly created session repositories do not use this legacy sharing mode.
+
+If the objects are still available, you can make an independent copy:
+
+1. Close Pi and stop Git maintenance and other writers to both repositories. Back up the original session directory, its Pi session JSONL, and the object store it borrows from. Leave enough disk space for an independent copy.
+2. From the installed package directory (or `packages/pi-workspace-history` in a checkout), run:
+
+   ```bash
+   node scripts/dissociate-session.mjs "/path/to/sessions/<session-id>/repo.git" "/path/to/Pi-session.jsonl"
+   ```
+
+   The paths must refer to the original session repository and the Pi JSONL with the matching session ID. The command copies the repository, pins the commits recorded in that JSONL and any `turn-snapshots.json`, and verifies the copy with `git fsck` after detaching it from the original object store. It prints the verified copy's path on success, without changing the original or either history file. Missing recorded objects stop the command; they cannot be recovered without a backup. The tool accepts the single plain alternate path and standard Git configuration of uncustomized legacy shared clones; it refuses repository-specific settings such as config includes or repack overrides.
+3. Still offline, move the original `repo.git` to a safe backup location outside the managed history directory, then rename the verified copy to `repo.git`. If the second rename fails, move the original back before restarting Pi. Resume and verify a known snapshot before retiring any backup. Migration does not exempt the session from history retention limits.
+
 ## Local Development
 
 The repository is configured for direct local extension loading:
@@ -180,6 +196,7 @@ npm pack --workspace @dianel/pi-workspace-history --dry-run
 
 ## Recent Changes
 
+- 1.0.6: restore commands check the actual shadow HEAD and verify that the requested snapshot still exists before restoring. A missing current baseline is captured again before the next user turn; old entries are not rewritten. Newly recorded snapshots are protected from Git garbage collection in independent session repositories. An offline migration tool is available for legacy shared session repositories.
 - 1.0.4: tested against Pi 1.3.0; custom-message runs no longer attach snapshots to a previous user turn.
 - Queued steering snapshots follow the delivered user message, not the preceding custom or user response; tool-result leaves use Pi's persisted assistant anchor.
 - Restored actual file undo/redo with cancellation rollback and dirty-workspace protection.
@@ -212,7 +229,7 @@ Notes:
 
 - History is isolated from the user's project `.git` history.
 - Old workspace-local `.pi/workspace-history/` state is not migrated automatically.
-- Cleanup is LRU-style based on recent use.
+- Cleanup is LRU-style based on recent use. It can remove whole session or workspace repositories even while Pi's conversation records remain. Git references do not override these limits. A snapshot whose Git objects are gone cannot be restored without a copy; `/checkpoint` saves the current files, not the missing snapshot.
 - In `auto` mode, the plugin disables itself in broad directories such as the user home folder to avoid expensive scans and startup stalls.
 
 ## License
