@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import test, { after } from "node:test";
 
-// The extension resolves the agent directory at import time, so isolate it before importing.
 const root = mkdtempSync(join(tmpdir(), "pi-hooks-rules-lifecycle-"));
 const agentDir = join(root, "agent");
 const cwd = join(root, "project");

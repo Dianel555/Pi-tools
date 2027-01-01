@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-// The extension resolves the agent directory at import time, so isolate it before importing.
 const root = mkdtempSync(join(tmpdir(), "pi-hooks-rules-events-"));
 const agentDir = join(root, "agent");
 const cwd = join(root, "project");
@@ -33,10 +32,10 @@ type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 type HookSpec = { event: string; mode: "allow" | "deny" | "context" | "exit"; value?: string };
 let configCount = 0;
 
-async function setup(specs: HookSpec[]) {
+async function setup(specs: HookSpec[], profile = agentDir) {
   const log = join(root, `payloads-${++configCount}.jsonl`);
   writeFileSync(
-    join(agentDir, "hooks-rules.json"),
+    join(profile, "hooks-rules.json"),
     JSON.stringify({
       version: 1,
       hooks: specs.map((spec, index) => ({
@@ -260,6 +259,41 @@ test("/hooks test uses a user-triggered before_agent_start sample", async () => 
   assert.deepEqual(payloads(), [
     { hook_event_name: "before_agent_start", cwd, message_type: "user", prompt: "pi hook test" },
   ]);
+});
+
+test("a reused extension factory binds rules, hooks, placeholders and writes to each instance's agent directory", async () => {
+  const secondDir = join(root, "second");
+  for (const dir of [agentDir, secondDir]) {
+    mkdirSync(join(dir, "rules"), { recursive: true });
+    writeFileSync(join(dir, "rules", "profile.md"), `Rule: ${dir}`);
+  }
+  const start = async (instance: Awaited<ReturnType<typeof setup>>, dir: string) => {
+    const sections: Record<string, string> = {};
+    const result = await instance.emit("before_agent_start", { prompt: "hi", systemPromptOptions: { sections } });
+    assert.ok(sections.auto_loaded_rules.endsWith(`Rule: ${dir}`), "rules must come from the instance profile");
+    assert.deepEqual(result, { message: { customType: "hooks-rules-context", content: dir, display: false } });
+  };
+  const specs: HookSpec[] = [{ event: "before_agent_start", mode: "context", value: "${agentDir}" }];
+  const first = await setup(specs);
+  const firstConfig = join(agentDir, "hooks-rules.json");
+  const original = readFileSync(firstConfig, "utf8");
+  process.env.PI_CODING_AGENT_DIR = secondDir;
+  try {
+    const second = await setup(specs, secondDir);
+    await start(second, secondDir);
+    await first.command("reload");
+    await start(first, agentDir);
+    assert.equal(first.payloads().length, 1);
+    assert.equal(second.payloads().length, 1);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    await second.command("disable secret-guard");
+    assert.equal(readFileSync(firstConfig, "utf8"), original);
+    const config = JSON.parse(readFileSync(join(secondDir, "hooks-rules.json"), "utf8"));
+    assert.equal(config.overrides["secret-guard"].enabled, false);
+    await start(second, secondDir);
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+  }
 });
 
 test("session_shutdown hooks receive the reason and report failures", async () => {

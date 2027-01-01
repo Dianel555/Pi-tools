@@ -1,6 +1,6 @@
 # pi-hooks-rules
 
-A Pi 0.84.3+ package (compatible with Pi 1.0 and 1.3) for Node.js 22.19+ that provides:
+A Pi 0.84.3+ package (tested with Pi 1.12.0) for Node.js 22.19+ that provides:
 
 - `/hooks` interactive management and command-line actions.
 - Global and trusted-project hook configuration.
@@ -50,6 +50,8 @@ Hooks are configured as JSON and run around Pi tool calls and lifecycle events. 
 | Project | `.pi/hooks-rules.json` | Optional; loaded only when the project is trusted and has a Pi trust marker |
 
 The merge order is **bundled → global → project**. A later definition with the same `id` replaces the complete earlier definition; fields are not merged. An `overrides` entry changes only `enabled`, which lets you disable a bundled hook without copying its command or matcher. Unknown override IDs and invalid JSON stop hook loading and are reported by `/hooks reload`.
+
+`~/.pi/agent` is the default. With `--agent-dir` or `PI_CODING_AGENT_DIR`, global hooks, rules, and `${agentDir}` use the directory Pi reports when the extension instance is created. `/hooks reload` rereads that same profile. SDK hosts must set `PI_CODING_AGENT_DIR` before creating the instance; the SDK's `agentDir` option alone is not exposed to extensions.
 
 Do not edit the installed `hooks.json`: package upgrades replace it. Put personal defaults in the global file and project policy in the project file.
 
@@ -388,6 +390,8 @@ paths:
   - "**/xxx/**"
 ---
 ```
+
+For Pi's local file tools, path-scoped rules and the bundled syntax check resolve `file://` URLs, home paths, and Windows shell drive paths. `write` uses the exact spelling. For alternate spellings such as Unicode spaces, `edit` uses matching patch headers and `read` checks local entries in Pi's order. Pi does not include the final path in `tool_result`, so a concurrent rename can affect read matching. Custom hooks still receive the original `path` and `file_path`.
 
 Project hooks and rules load only when the project also contains a Pi trust-triggering resource and the project is trusted. The check uses Pi's own trust detection, so it follows the running Pi version; on Pi 1.0 the resources are `.pi/settings.json`, `.pi/mcp.json`, `.pi/extensions/`, `.pi/skills/`, `.pi/prompts/`, `.pi/themes/`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md`, or project/ancestor `.agents/skills/`. This prevents a repository containing only hidden hook/rule files from bypassing Pi's trust prompt.
 

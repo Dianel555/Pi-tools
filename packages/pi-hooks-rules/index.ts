@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -8,6 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -17,6 +19,7 @@ import {
   parseFrontmatter,
   type ExtensionAPI,
   type ExtensionContext,
+  type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 
 const TOOL_HOOK_EVENTS = ["tool_call", "tool_result"] as const;
@@ -95,11 +98,9 @@ export function countLoadedRules(rules: RuleDocument[], injectedScopedRules: Rea
   return rules.filter((rule) => !rule.paths || injectedScopedRules.has(rule.path)).length;
 }
 
-const agentDir = getAgentDir();
 const extensionDir = dirname(fileURLToPath(import.meta.url));
 const hooksDir = join(extensionDir, "hooks");
 const bundledConfigPath = join(extensionDir, "hooks.json");
-const globalConfigPath = join(agentDir, "hooks-rules.json");
 const MAX_RECENT_RUNS = 100;
 const MAX_OUTPUT_CHARS = 8_000;
 const MAX_CAPTURE_CHARS = 64_000;
@@ -308,7 +309,7 @@ export function matchesRulePath(path: string, patterns: string[]): boolean {
 export function collectRules(
   cwd: string,
   projectTrusted: boolean,
-  locations: { agentDir: string } = { agentDir },
+  locations: { agentDir: string } = { agentDir: getAgentDir() },
 ): RuleDocument[] {
   const roots = [{ path: join(locations.agentDir, "rules"), label: "~/.pi/agent/rules" }];
   if (projectTrusted) roots.push({ path: join(cwd, CONFIG_DIR_NAME, "rules"), label: `${CONFIG_DIR_NAME}/rules` });
@@ -322,6 +323,74 @@ export function collectRules(
       return [{ path: `${root.label}/${relative(root.path, path).replaceAll("\\", "/")}`, ...rule }];
     }),
   );
+}
+
+function absoluteToolPath(cwd: string, path: string): string {
+  if (process.platform === "win32" && !path.includes("\\")) {
+    const drive = path.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+    if (drive) return resolve(`${drive[1].toUpperCase()}:/${drive[2] ?? ""}`);
+  }
+  if (path === "~") return homedir();
+  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+    return join(homedir(), path.slice(2));
+  }
+  return resolve(cwd, path);
+}
+
+// Pi 1.12 passes the requested spelling, not the resolved target, to tool_result.
+// Keep the host's lookup order until the extension API exposes that target directly.
+function fileSpellings(path: string): Set<string> {
+  const candidates = new Set<string>();
+  for (const name of new Set([path, path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")])) {
+    const decomposed = name.normalize("NFD");
+    candidates.add(name);
+    candidates.add(name.replace(/ (AM|PM)\./gi, "\u202f$1."));
+    candidates.add(decomposed);
+    candidates.add(name.replaceAll("'", "’"));
+    candidates.add(decomposed.replaceAll("'", "’"));
+  }
+  return candidates;
+}
+
+function toolResultPath(tool: string, event: ToolResultEvent, cwd: string): string | undefined {
+  const supplied = event.input.path;
+  if (!["read", "write", "edit"].includes(tool) || typeof supplied !== "string" || !supplied) return undefined;
+  const isUrl = supplied.startsWith("file://");
+  let path: string;
+  try {
+    path = isUrl ? fileURLToPath(supplied) : supplied;
+  } catch {
+    return undefined;
+  }
+  const exact = absoluteToolPath(cwd, path);
+  if (tool === "write" || event.isError) return exact;
+  if (tool === "edit") {
+    // Another file may have appeared since the edit. Only accept a patch spelling
+    // derived from the requested path, never an arbitrary path from tool output.
+    const patch = (event.details as { patch?: unknown } | undefined)?.patch;
+    if (typeof patch !== "string") return exact;
+    const shown = /^--- ([^\r\n]+)\r?\n\+\+\+ \1\r?\n/.exec(patch)?.[1];
+    if (!shown || shown === supplied) return exact;
+    let edited: string;
+    try {
+      edited = isUrl ? fileURLToPath(shown) : shown;
+    } catch {
+      return undefined;
+    }
+    return fileSpellings(path).has(edited) ? absoluteToolPath(cwd, edited) : undefined;
+  }
+  const spellings = fileSpellings(path);
+  if (spellings.size === 1) return exact;
+  for (const spelling of spellings) {
+    const candidate = absoluteToolPath(cwd, spelling);
+    try {
+      lstatSync(candidate);
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return candidate;
+    }
+  }
+  return exact;
 }
 
 function hookEnvelope(
@@ -489,6 +558,9 @@ function formatHook(hook: LoadedHook): string {
 }
 
 export default function hooksAndRulesExtension(pi: ExtensionAPI) {
+  // Pi can reuse the same module for different profiles. Keep each instance's reads and writes together.
+  const agentDir = getAgentDir();
+  const globalConfigPath = join(agentDir, "hooks-rules.json");
   let hooks: LoadedHook[] = [];
   let recentRuns: HookRun[] = [];
   let rules: RuleDocument[] = [];
@@ -536,7 +608,7 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
     }
 
     try {
-      rules = collectRules(ctx.cwd, projectAllowed);
+      rules = collectRules(ctx.cwd, projectAllowed, { agentDir });
     } catch (error) {
       rules = [];
       rulesError = error instanceof Error ? error.message : String(error);
@@ -558,9 +630,7 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
     return selectedRules.map((rule) => `### ${rule.path}\n\n${rule.content}`).join("\n\n");
   }
 
-  function scopedRulesForTool(toolName: string, input: Record<string, unknown>, cwd: string): RuleDocument[] {
-    if (!(["read", "write", "edit"] as string[]).includes(toolName) || typeof input.path !== "string") return [];
-    const absolute = resolve(cwd, input.path);
+  function scopedRulesForTool(absolute: string, cwd: string): RuleDocument[] {
     const relativeTarget = relative(cwd, absolute);
     if (!relativeTarget || isAbsolute(relativeTarget)) return [];
     const target = normalizeRulePath(relativeTarget);
@@ -1055,12 +1125,17 @@ export default function hooksAndRulesExtension(pi: ExtensionAPI) {
       content: event.content,
       isError: event.isError,
     }, hasProjectTrustMarker(ctx.cwd) && ctx.isProjectTrusted());
-    const scopedRules = scopedRulesForTool(toolName, event.input, ctx.cwd);
+    const target = toolResultPath(toolName, event, ctx.cwd);
+    const scopedRules = target ? scopedRulesForTool(target, ctx.cwd) : [];
     scopedRules.forEach((rule) => injectedScopedRules.add(rule.path));
     if (scopedRules.length > 0) updateStatus(ctx);
     const messages: string[] = [];
     for (const hook of hooks.filter((candidate) => matchesHook(candidate, "tool_result", toolName))) {
-      const result = await executeHook(hook, toolName, payload, ctx.cwd, ctx.signal);
+      // Custom hooks retain the original path and file_path, even for file URLs.
+      const hookPayload = hook.isBundled && hook.id === "syntax-format-check"
+        ? { ...payload, tool_input: { ...payload.tool_input, file_path: target ?? "" } }
+        : payload;
+      const result = await executeHook(hook, toolName, hookPayload, ctx.cwd, ctx.signal);
       if (result.code !== 0) {
         result.run.status = "failed";
         messages.push(
